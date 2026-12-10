@@ -43,6 +43,23 @@ class AppPreferences(
     private val dataStore = context.dataStore
     val database = LibraryDatabase(context.applicationContext, json)
     private val libraryCacheMutex = Mutex()
+    private val accountNameKey = stringPreferencesKey("account_name")
+    private val accountIdKey = stringPreferencesKey("account_id")
+    private val accessPathsKey = stringPreferencesKey("account_paths")
+    val accountName: Flow<String> = dataStore.data.map { it[accountNameKey].orEmpty() }.distinctUntilChanged()
+    val accountAccess: Flow<Pair<String, Set<String>>> = dataStore.data.map { prefs ->
+        prefs[accountIdKey].orEmpty() to runCatching { json.decodeFromString<List<String>>(prefs[accessPathsKey] ?: "[]").toSet() }.getOrDefault(emptySet())
+    }.distinctUntilChanged()
+    suspend fun rememberAccess(token: String, paths: List<String>) {
+        dataStore.edit { if (it[Keys.SERVER_TOKEN] == token) it[accessPathsKey] = json.encodeToString(paths) }
+    }
+    suspend fun setAccount(token: String, username: String, id: String = "") {
+        apiToken = token
+        dataStore.edit {
+            if (it[accountIdKey] != id) it[accessPathsKey] = "[]"
+            it[Keys.SERVER_TOKEN] = token; it[accountNameKey] = username; it[accountIdKey] = id
+        }
+    }
     val serverToken: Flow<String> = dataStore.data.map { it[Keys.SERVER_TOKEN].orEmpty() }.distinctUntilChanged()
     @Volatile var apiToken: String = ""
         private set
@@ -79,13 +96,16 @@ class AppPreferences(
             )
         }.getOrDefault(GroupMode.entries.toList())
     }
+    private fun accountKey(prefs: Preferences, key: Preferences.Key<String>): Preferences.Key<String> =
+        prefs[accountIdKey]?.takeIf { it.isNotBlank() }?.let { stringPreferencesKey("${key.name}:user:$it") } ?: key
+
     val favorites: Flow<Set<String>> = dataStore.data.map { prefs ->
-        val raw = prefs[Keys.FAVORITES].orEmpty()
+        val raw = prefs[accountKey(prefs, Keys.FAVORITES)].orEmpty()
         if (raw.isBlank()) emptySet()
         else runCatching { json.decodeFromString<List<String>>(raw).toSet() }.getOrDefault(emptySet())
     }
     val listeningBehavior: Flow<Map<String, TrackBehavior>> = dataStore.data.map { prefs ->
-        val raw = prefs[Keys.LISTENING_BEHAVIOR].orEmpty()
+        val raw = prefs[accountKey(prefs, Keys.LISTENING_BEHAVIOR)].orEmpty()
         if (raw.isBlank()) emptyMap()
         else runCatching { json.decodeFromString<Map<String, TrackBehavior>>(raw) }.getOrDefault(emptyMap())
     }
@@ -142,7 +162,7 @@ class AppPreferences(
     suspend fun toggleFavorite(trackId: String): Boolean {
         var nowFavorite = false
         dataStore.edit { prefs ->
-            val current = prefs[Keys.FAVORITES].orEmpty()
+            val current = prefs[accountKey(prefs, Keys.FAVORITES)].orEmpty()
                 .let { raw ->
                     if (raw.isBlank()) mutableSetOf()
                     else runCatching { json.decodeFromString<List<String>>(raw).toMutableSet() }
@@ -155,7 +175,7 @@ class AppPreferences(
                 current.add(trackId)
                 true
             }
-            prefs[Keys.FAVORITES] = json.encodeToString(current.toList())
+            prefs[accountKey(prefs, Keys.FAVORITES)] = json.encodeToString(current.toList())
         }
         return nowFavorite
     }
@@ -267,7 +287,7 @@ class AppPreferences(
         update: (TrackBehavior) -> TrackBehavior,
     ) {
         dataStore.edit { prefs ->
-            val current = prefs[Keys.LISTENING_BEHAVIOR].orEmpty()
+            val current = prefs[accountKey(prefs, Keys.LISTENING_BEHAVIOR)].orEmpty()
             val map = if (current.isBlank()) {
                 mutableMapOf()
             } else {
@@ -275,7 +295,7 @@ class AppPreferences(
                     .getOrDefault(mutableMapOf())
             }
             map[trackId] = update(map[trackId] ?: TrackBehavior())
-            prefs[Keys.LISTENING_BEHAVIOR] = json.encodeToString(map)
+            prefs[accountKey(prefs, Keys.LISTENING_BEHAVIOR)] = json.encodeToString(map)
         }
     }
 

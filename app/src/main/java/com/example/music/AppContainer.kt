@@ -1,5 +1,6 @@
 package com.example.music
 
+import kotlinx.coroutines.launch
 import android.content.Context
 import com.example.music.data.download.DownloadManager
 import com.example.music.data.library.LibraryRepository
@@ -27,7 +28,10 @@ class AppContainer(context: Context) {
     val preferences = AppPreferences(appContext, json)
     val scanner = MusicScanner(appContext)
     val safStorage = SafStorage(appContext)
-    val serverClient = ServerClient(json) { preferences.apiToken }
+    private val accountScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    val serverClient = ServerClient(json, onLibrary = { token, files ->
+        accountScope.launch { preferences.rememberAccess(token, files.map { it.path }) }
+    }) { preferences.apiToken }
     val sidecarArtSync = SidecarArtSync(appContext, preferences, safStorage, serverClient)
     val trackArtRepository = TrackArtRepository(appContext, sidecarArtSync)
     val networkMonitor = NetworkMonitor(appContext)

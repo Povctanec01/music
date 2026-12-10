@@ -19,6 +19,7 @@ class ServerTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
         self.patches = [
+            patch.object(server, "AUTH_ENABLED", False),
             patch.object(server, 'MUSIC_DIR', root / 'music'),
             patch.object(server, 'ART_CACHE_DIR', root / 'art'),
             patch.object(server, 'WEB_DIR', root / 'web'),

@@ -98,6 +98,41 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    val accountName = preferences.accountName.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
+    val accountBusy = MutableStateFlow(false)
+    val accountMessage = MutableStateFlow("")
+    fun signIn(username: String, password: String, register: Boolean) {
+        if (accountBusy.value) return
+        viewModelScope.launch {
+            accountBusy.value = true
+            accountMessage.value = ""
+            try {
+                val endpoint = server.pickEndpoint(preferences.lanUrlOnce(), preferences.tailscaleUrlOnce()) ?: error("Сервер недоступен")
+                val result = server.account(endpoint.baseUrl, if (register) "register" else "login", username, password)
+                container.downloadManager.cancel()
+                container.playbackController.clearQueue()
+                preferences.setAccount(result.token, result.user?.username.orEmpty(), result.user?.id.orEmpty())
+                accountMessage.value = "Вход выполнен"
+            } catch (e: Exception) { accountMessage.value = e.message ?: "Ошибка входа" }
+            finally { accountBusy.value = false }
+        }
+    }
+    fun signOut() {
+        if (accountBusy.value) return
+        viewModelScope.launch {
+            accountBusy.value = true
+            try {
+                val endpoint = server.pickEndpoint(preferences.lanUrlOnce(), preferences.tailscaleUrlOnce()) ?: error("Сервер недоступен")
+                server.account(endpoint.baseUrl, "logout")
+                container.downloadManager.cancel()
+                container.playbackController.clearQueue()
+                preferences.setAccount("", "")
+                accountMessage.value = "Вы вышли из аккаунта"
+            } catch (e: Exception) { accountMessage.value = e.message ?: "Ошибка выхода" }
+            finally { accountBusy.value = false }
+        }
+    }
+
     fun setServerToken(token: String) { viewModelScope.launch { preferences.setServerToken(token) } }
 
     fun setLanUrl(url: String) {

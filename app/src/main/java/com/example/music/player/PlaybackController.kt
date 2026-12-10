@@ -203,6 +203,14 @@ class PlaybackController(
         player.addMediaItem(player.currentMediaItemIndex + 1, priority(requested, true))
     }
 
+    fun clearQueue() {
+        invalidateQueueWork()
+        orderedQueue = emptyList()
+        shufflePool = emptyList()
+        recentShuffleIds.clear()
+        controller?.let { it.pause(); it.clearMediaItems(); publish(it) }
+    }
+
     fun togglePlayPause() {
         val player = controller ?: return
         if (player.isPlaying) player.pause() else player.play()

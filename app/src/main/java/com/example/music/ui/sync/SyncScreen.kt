@@ -27,6 +27,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -43,6 +44,8 @@ import com.example.music.domain.model.DownloadStatus
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SyncScreen(viewModel: SyncViewModel = viewModel()) {
+    var sharing by remember { mutableStateOf<String?>(null) }
+    sharing?.let { TrackSharingDialog(it) { sharing = null } }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val tasks by viewModel.downloads.tasks.collectAsStateWithLifecycle()
     val running by viewModel.downloads.running.collectAsStateWithLifecycle()
@@ -195,16 +198,18 @@ fun SyncScreen(viewModel: SyncViewModel = viewModel()) {
             }
 
             LazyColumn(Modifier.fillMaxSize()) {
-                items(state.newFiles, key = { it.path }) { file ->
+                items(state.files, key = { it.path }) { file ->
                     ListItem(
                         headlineContent = {
                             Text(file.path.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         },
                         supportingContent = {
-                            Text("${file.path.substringBeforeLast('/', "")} • ${formatBytes(file.size)}")
+                            Text("${when(file.access) { "mine" -> "Моя музыка"; "shared" -> "От ${file.ownerName}"; else -> "Общая коллекция" }} • ${formatBytes(file.size)}")
                         },
+                        trailingContent = { if (file.access == "mine") TextButton(onClick = { sharing = file.path }) { Text("Поделиться") } },
                         leadingContent = {
                             Checkbox(
+                                enabled = state.newFiles.any { it.path == file.path },
                                 checked = file.path in state.selected,
                                 onCheckedChange = { viewModel.toggle(file.path) },
                             )

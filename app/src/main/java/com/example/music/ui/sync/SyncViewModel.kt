@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 data class SyncUiState(
+    val files: List<RemoteFile> = emptyList(),
     val checking: Boolean = false,
     val endpoint: ServerEndpoint? = null,
     val error: String? = null,
@@ -60,6 +61,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
             endpoint = core.endpoint,
             error = core.error,
             remoteCount = core.remote.size,
+            files = core.remote,
             newFiles = missing,
             selected = core.selected,
             folderSelected = !folder.isNullOrBlank(),
@@ -67,14 +69,16 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SyncUiState())
 
     init {
-        refresh()
+        viewModelScope.launch { preferences.serverToken.collect { remote.value = emptyList(); selected.value = emptySet(); refresh() } }
     }
 
     fun refresh() {
         viewModelScope.launch {
             checking.value = true
             error.value = null
+            val sessionToken = preferences.apiToken
             try {
+                check(sessionToken.isNotBlank()) { "Войдите в аккаунт в настройках" }
                 val lan = preferences.lanUrlOnce()
                 val tailscale = preferences.tailscaleUrlOnce()
                 val found = server.pickEndpoint(lan, tailscale)
@@ -85,6 +89,7 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     error.value = "Сервер недоступен. Проверьте Wi‑Fi или Tailscale."
                 } else {
                     val files = server.library(found.baseUrl)
+                    if (preferences.apiToken != sessionToken) return@launch
                     remote.value = files
                     selected.value = diff(library.tracks.value, files).map { it.path }.toSet()
                 }

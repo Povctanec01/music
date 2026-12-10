@@ -25,7 +25,8 @@ import {
 } from './storage'
 import { TrimPage } from './TrimPage'
 import { TrackArt } from './TrackArt'
-import { authorizedFetch, loadAccessToken, saveAccessToken, uploadAudio } from './api'
+import { authorizedFetch, uploadAudio } from './api'
+import { ShareButton } from './Accounts'
 import { TrashPanel } from './TrashPanel'
 import { registerMediaActions, updateMediaMetadata, updateMediaPlayback, updateMediaPosition } from './mediaSession'
 import { emptyQueue, selectedQueue, enqueueNext, hasPriorityNext, advanceQueue, selectQueuedTrack, removeQueuedTrack, type PlaybackQueue } from './playbackQueue'
@@ -48,6 +49,7 @@ function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null)
   const [status, setStatus] = useState('Загружаю библиотеку с Orange Pi…')
   const [uploadDir, setUploadDir] = useState('')
+  const [accessFilter, setAccessFilter] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [libraryTab, setLibraryTab] = useState<LibraryTab>(() => {
     const saved = loadLibraryTab()
@@ -74,8 +76,8 @@ function App() {
     [remoteTracks, behavior, favorites],
   )
   const visibleTracks = useMemo(
-    () => sortTracks(filterTracks(remoteTracks, searchQuery), sortMode),
-    [remoteTracks, searchQuery, sortMode],
+    () => sortTracks(filterTracks(remoteTracks.filter(t => accessFilter === 'all' || t.access === accessFilter), searchQuery), sortMode),
+    [remoteTracks, searchQuery, sortMode, accessFilter],
   )
   const queue = playbackQueue.entries
   const currentIndex = playbackQueue.index
@@ -170,6 +172,9 @@ function App() {
     // setup/cleanup at mount; an element can only have one media source node.
     audio.addEventListener('play', initializeLoudness)
     return () => {
+      audio.pause()
+      audio.removeAttribute('src')
+      audio.load()
       audio.removeEventListener('play', initializeLoudness)
       loudnessRef.current?.dispose()
       loudnessRef.current = null
@@ -308,12 +313,13 @@ function App() {
   async function refreshRemoteLibrary() {
     setLoadingRemote(true)
     try {
-      const response = await fetch(`${serverUrl.replace(/\/$/, '')}/api/library`)
+      const response = await authorizedFetch(`${serverUrl.replace(/\/$/, '')}/api/library`)
       if (!response.ok) throw new Error(`Orange Pi API: ${response.status}`)
-      const payload = (await response.json()) as { files: Array<{ path: string; size: number; mtime: number; durationMs?: number; title?: string; artist?: string; album?: string }> }
+      const payload = (await response.json()) as { files: Array<{ path: string; size: number; mtime: number; durationMs?: number; title?: string; artist?: string; album?: string; access?: MusicTrack["access"]; ownerName?: string; canManage?: boolean }> }
       const tracks = payload.files.map((item) => ({
         ...createRemoteTrack(item.path, item.size, item.mtime, serverUrl),
         durationMs: item.durationMs ?? 0,
+        access: item.access, ownerName: item.ownerName, canManage: item.canManage,
         ...(item.title ? { title: item.title } : {}),
         ...(item.artist ? { artist: item.artist } : {}),
         ...(item.album ? { album: item.album } : {}),
@@ -591,7 +597,8 @@ function App() {
           </div>
         )}
 
-        <Routes>
+        <div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной'],['common','Общая коллекция']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>
+      <Routes>
           <Route
             path="/"
             element={
@@ -599,7 +606,7 @@ function App() {
                 libraryTracks={visibleTracks}
                 sections={sections.map((section) => ({
                   ...section,
-                  tracks: filterTracks(section.tracks, searchQuery),
+                  tracks: filterTracks(section.tracks.filter(t => accessFilter === 'all' || t.access === accessFilter), searchQuery),
                 })).filter((section) => section.tracks.length > 0)}
                 libraryTab={libraryTab}
                 sortMode={sortMode}
@@ -1159,8 +1166,7 @@ function SettingsPage(props: {
   } = props
   const hasDirectoryPicker =
     typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
-  const [tokenDraft, setTokenDraft] = useState(() => ({ base: serverUrl, value: loadAccessToken(serverUrl) }))
-  const accessToken = tokenDraft.base === serverUrl ? tokenDraft.value : loadAccessToken(serverUrl)
+
 
   useEffect(() => {
     let cancelled = false
@@ -1198,13 +1204,7 @@ function SettingsPage(props: {
           Базовый URL сервера
           <input value={serverUrl} onChange={(event) => onServerUrlChange(event.target.value)} />
         </label>
-        <label className="field">
-          Ключ доступа сервера
-          <input type="password" autoComplete="off" value={accessToken} onChange={event => {
-            setTokenDraft({ base: serverUrl, value: event.target.value })
-            saveAccessToken(event.target.value, serverUrl)
-          }} />
-        </label>
+
         <p className="subtitle" style={{ marginTop: -6, marginBottom: 12 }}>
           Если сайт открыт с Orange Pi (LAN или Tailscale), используется адрес текущей страницы автоматически.
         </p>
@@ -1376,6 +1376,7 @@ function TrackActionsMenu(props: { track: MusicTrack; onDelete: () => void }) {
           <button
             type="button"
             className="track-actions-item danger"
+            disabled={track.canManage === false}
             role="menuitem"
             onClick={() => {
               setOpen(false)
@@ -1415,6 +1416,7 @@ function TrackCard(props: {
       </button>
       <div className="card-footer">
         <PlayNextButton track={track} onClick={onPlayNext} />
+        <ShareButton track={track} />
         <button
           type="button"
           className={`favorite plain ${favorite ? 'is-favorite' : ''}`}
@@ -1460,6 +1462,7 @@ function TrackRow(props: {
         <span className="track-meta">{trailingMeta}</span>
       </button>
       <PlayNextButton track={track} onClick={onPlayNext} />
+        <ShareButton track={track} />
       <button type="button" className={`favorite plain ${favorite ? 'is-favorite' : ''}`} onClick={onToggleFavorite}>
         {favorite ? '♥' : '♡'}
       </button>
@@ -1536,7 +1539,7 @@ function youtubeArtUrlFromPath(path: string) {
 }
 
 function createRemoteTrack(path: string, size: number, mtime: number, baseUrl: string): MusicTrack {
-  const parts = path.split('/')
+  const parts = (path.startsWith('users/') ? path.split('/').slice(2).join('/') : path).split('/')
   const fileName = parts.pop() ?? path
   const title = fileName.replace(/\.[^.]+$/, '')
   const album = parts.length > 1 ? parts[parts.length - 1] : ''

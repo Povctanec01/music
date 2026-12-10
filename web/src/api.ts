@@ -1,23 +1,9 @@
 import { sha256Blob } from './sha256.ts'
 
-function tokenKey(baseUrl?: string) {
-  return `music-server-token:${new URL(baseUrl || location.origin, location.origin).origin}`
-}
-
-export function loadAccessToken(baseUrl?: string): string {
-  try { return sessionStorage.getItem(tokenKey(baseUrl)) ?? '' } catch { return '' }
-}
-
-export function saveAccessToken(token: string, baseUrl?: string) {
-  try { sessionStorage.setItem(tokenKey(baseUrl), token.trim()) } catch { /* unavailable storage */ }
-}
-
 export async function authorizedFetch(url: string, init: RequestInit = {}) {
   const headers = new Headers(init.headers)
-  const token = loadAccessToken(url)
-  if (token) headers.set('Authorization', `Bearer ${token}`)
-  const response = await fetch(url, { ...init, headers })
-  if (response.status === 401) throw new Error('Введите ключ доступа сервера в настройках')
+  const response = await fetch(url, { ...init, headers, credentials: 'include', cache: 'no-store' })
+  if (response.status === 401) { if (typeof window !== 'undefined') window.dispatchEvent(new Event('music-session-expired')); throw new Error('Войдите в аккаунт') }
   if (response.status === 503) throw new Error('Доступ на запись не настроен на сервере')
   return response
 }

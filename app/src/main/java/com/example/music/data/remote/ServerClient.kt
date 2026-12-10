@@ -22,13 +22,12 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
-class ServerClient(private val json: Json, private val tokenProvider: () -> String = { "" }) {
+class ServerClient(private val json: Json, private val onLibrary: (String, List<RemoteFile>) -> Unit = { _, _ -> }, private val tokenProvider: () -> String = { "" }) {
     private val authorization = Interceptor { chain ->
         val request = chain.request()
         val token = tokenProvider()
-        val writes = request.method !in setOf("GET", "HEAD", "OPTIONS") ||
-            request.url.encodedPath in setOf("/api/art/refresh", "/api/art/prefetch", "/api/library/refresh", "/api/trash")
-        chain.proceed(if (writes && token.isNotBlank()) request.newBuilder().header("Authorization", "Bearer $token").build() else request)
+        val protected = request.url.encodedPath.startsWith("/api/") || request.url.encodedPath.startsWith("/files/")
+        chain.proceed(if (protected && token.isNotBlank()) request.newBuilder().header("Authorization", "Bearer $token").build() else request)
     }
 
     private val healthClient = OkHttpClient.Builder()
@@ -53,11 +52,32 @@ class ServerClient(private val json: Json, private val tokenProvider: () -> Stri
         .build()
 
     private val downloadHttp = OkHttpClient.Builder()
+        .addInterceptor(authorization)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
+
+    suspend fun account(baseUrl: String, action: String, username: String = "", password: String = ""): AccountResult = withContext(Dispatchers.IO) {
+        val body = json.encodeToString(AccountCredentials(username, password)).toRequestBody("application/json".toMediaType())
+        val request = Request.Builder().url(normalize(baseUrl) + "/api/auth/" + action).post(body).build()
+        http.newCall(request).execute().use { response ->
+            val result = json.decodeFromString<AccountResult>(response.body?.string().orEmpty())
+            check(response.isSuccessful) { result.error.ifBlank { "Ошибка входа: ${response.code}" } }
+            result
+        }
+    }
+
+    suspend fun shares(baseUrl: String, path: String, selected: List<String>? = null): ShareResult = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(normalize(baseUrl) + "/api/shares?path=" + URLEncoder.encode(path, StandardCharsets.UTF_8.name()))
+        if (selected != null) request.post(json.encodeToString(ShareRequest(path, selected)).toRequestBody("application/json".toMediaType()))
+        http.newCall(request.build()).execute().use { response ->
+            val result = json.decodeFromString<ShareResult>(response.body?.string().orEmpty())
+            check(response.isSuccessful) { result.error.ifBlank { "Не удалось изменить доступ" } }
+            result
+        }
+    }
 
     suspend fun health(baseUrl: String): Boolean = withContext(Dispatchers.IO) {
         if (baseUrl.isBlank()) return@withContext false
@@ -83,16 +103,17 @@ class ServerClient(private val json: Json, private val tokenProvider: () -> Stri
     }
 
     suspend fun library(baseUrl: String): List<RemoteFile> = withContext(Dispatchers.IO) {
+        val sessionToken = tokenProvider()
         val request = Request.Builder()
             .url(normalize(baseUrl) + "/api/library")
             .get()
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                error("Сервер ответил ${response.code}")
+                error(if (response.code == 401) "Войдите в аккаунт в настройках" else "Сервер ответил ${response.code}")
             }
             val body = response.body?.string().orEmpty()
-            json.decodeFromString<RemoteLibrary>(body).files
+            json.decodeFromString<RemoteLibrary>(body).files.also { onLibrary(sessionToken, it) }
         }
     }
 
@@ -103,7 +124,7 @@ class ServerClient(private val json: Json, private val tokenProvider: () -> Stri
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                error("Сервер ответил ${response.code}")
+                error(if (response.code == 401) "Войдите в аккаунт в настройках" else "Сервер ответил ${response.code}")
             }
             json.decodeFromString<ArtRefreshResult>(response.body?.string().orEmpty())
         }
@@ -116,7 +137,7 @@ class ServerClient(private val json: Json, private val tokenProvider: () -> Stri
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                error("Сервер ответил ${response.code}")
+                error(if (response.code == 401) "Войдите в аккаунт в настройках" else "Сервер ответил ${response.code}")
             }
             json.decodeFromString<ArtPrefetchResult>(response.body?.string().orEmpty())
         }
@@ -280,3 +301,9 @@ data class ArtPrefetchResult(
     val pending: Int = 0,
     val status: String = "",
 )
+
+@Serializable data class AccountCredentials(val username: String, val password: String)
+@Serializable data class AccountUser(val id: String, val username: String, val admin: Boolean = false)
+@Serializable data class AccountResult(val user: AccountUser? = null, val token: String = "", val error: String = "")
+@Serializable data class ShareRequest(val path: String, val selected: List<String>)
+@Serializable data class ShareResult(val users: List<AccountUser> = emptyList(), val selected: List<String> = emptyList(), val error: String = "")

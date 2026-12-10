@@ -1,0 +1,133 @@
+"""Accounts and track grants. Passwords and session tokens are never stored in plaintext."""
+import hashlib
+import hmac
+import re
+import secrets
+import sqlite3
+import time
+from contextlib import contextmanager
+
+
+class AccountError(Exception):
+    def __init__(self, status, message):
+        self.status, self.message = status, message
+
+
+@contextmanager
+def database(root):
+    root.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(root / '.accounts.sqlite3', timeout=30)
+    db.row_factory = sqlite3.Row
+    try:
+        db.executescript('''
+            CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE COLLATE NOCASE,
+                password TEXT NOT NULL, admin INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS shares(path TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(path,user_id));
+            CREATE TABLE IF NOT EXISTS attempts(address TEXT PRIMARY KEY, started INTEGER NOT NULL, count INTEGER NOT NULL);
+        ''')
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def public(user):
+    return {'id': user['id'], 'username': user['username'], 'admin': bool(user['admin'])}
+
+
+def digest(password, salt):
+    return hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1).hex()
+
+
+def sign_in(root, username, password, register, address):
+    if not isinstance(username, str) or not isinstance(password, str):
+        raise AccountError(400, 'Укажите логин и пароль')
+    username = username.strip()
+    if len(password.encode()) > 1024:
+        raise AccountError(400, 'Слишком длинный пароль')
+    now = int(time.time())
+    # Commit failed attempts too; do not allow exceptions to roll back throttling.
+    with database(root) as db:
+        attempt = db.execute('SELECT * FROM attempts WHERE address=?', (address,)).fetchone()
+        if attempt and now - attempt['started'] < 900 and attempt['count'] >= 20:
+            raise AccountError(429, 'Слишком много попыток. Попробуйте через 15 минут')
+        if not attempt or now - attempt['started'] >= 900:
+            db.execute('INSERT OR REPLACE INTO attempts VALUES (?,?,1)', (address, now))
+        else:
+            db.execute('UPDATE attempts SET count=count+1 WHERE address=?', (address,))
+    with database(root) as db:
+        db.execute('BEGIN IMMEDIATE')
+        if register:
+            if not re.fullmatch(r'[A-Za-z0-9_\-]{3,32}', username) or len(password) < 8:
+                raise AccountError(400, 'Логин: 3–32 латинских буквы, цифры, _ или -. Пароль: от 8 символов')
+            salt = secrets.token_hex(16)
+            admin = db.execute('SELECT count(*) FROM users').fetchone()[0] == 0
+            try:
+                db.execute('INSERT INTO users VALUES (?,?,?,?)', (secrets.token_hex(16), username, salt + ':' + digest(password, salt), admin))
+            except sqlite3.IntegrityError:
+                raise AccountError(409, 'Этот логин уже занят')
+        user = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
+        salt, expected = (user['password'] if user else '0' * 32 + ':' + '0' * 128).split(':')
+        if not hmac.compare_digest(digest(password, salt), expected) or not user:
+            raise AccountError(401, 'Неверный логин или пароль')
+        token = secrets.token_urlsafe(32)
+        db.execute('DELETE FROM sessions WHERE expires<?', (now,))
+        db.execute('INSERT INTO sessions VALUES (?,?,?)', (hashlib.sha256(token.encode()).hexdigest(), user['id'], now + 30 * 86400))
+        db.execute('DELETE FROM attempts WHERE address=?', (address,))
+        return public(user), token
+
+
+def session_user(root, token):
+    if not token:
+        return None
+    with database(root) as db:
+        user = db.execute('SELECT u.* FROM users u JOIN sessions s ON u.id=s.user_id WHERE s.hash=? AND s.expires>?',
+                          (hashlib.sha256(token.encode()).hexdigest(), int(time.time()))).fetchone()
+        return public(user) if user else None
+
+
+def logout(root, token):
+    with database(root) as db:
+        db.execute('DELETE FROM sessions WHERE hash=?', (hashlib.sha256(token.encode()).hexdigest(),))
+
+
+def owner(path):
+    parts = path.split('/')
+    return parts[1] if len(parts) >= 3 and parts[0] == 'users' else None
+
+
+def can_manage(user, path):
+    return bool(user and (owner(path) == user['id'] or (owner(path) is None and user['admin'])))
+
+
+def visible(root, user, path):
+    if not user or any(p in {'', '.', '..'} or p.startswith('.') for p in path.split('/')):
+        return False
+    if owner(path) is None or owner(path) == user['id']:
+        return True
+    with database(root) as db:
+        return db.execute('SELECT 1 FROM shares WHERE path=? AND user_id=?', (path, user['id'])).fetchone() is not None
+
+
+def library(root, user, files):
+    with database(root) as db:
+        granted = {r[0] for r in db.execute('SELECT path FROM shares WHERE user_id=?', (user['id'],))}
+        names = {r['id']: r['username'] for r in db.execute('SELECT id, username FROM users')}
+    return [{**f, 'access': 'common' if owner(f['path']) is None else 'mine' if owner(f['path']) == user['id'] else 'shared',
+             'ownerName': names.get(owner(f['path']), ''), 'canManage': can_manage(user, f['path'])}
+            for f in files if owner(f['path']) in (None, user['id']) or f['path'] in granted]
+
+
+def shares(root, user, path, recipients=None):
+    if owner(path) != user['id']:
+        raise AccountError(403, 'Делиться треком может только его владелец')
+    with database(root) as db:
+        users = [dict(r) for r in db.execute('SELECT id,username FROM users WHERE id!=? ORDER BY username', (user['id'],))]
+        if recipients is not None:
+            if not isinstance(recipients, list) or any(not isinstance(i, str) for i in recipients) or not set(recipients) <= {u['id'] for u in users}:
+                raise AccountError(400, 'Неизвестный пользователь')
+            db.execute('DELETE FROM shares WHERE path=?', (path,))
+            db.executemany('INSERT INTO shares VALUES (?,?)', [(path, i) for i in set(recipients)])
+        selected = [r[0] for r in db.execute('SELECT user_id FROM shares WHERE path=?', (path,))]
+    return {'users': users, 'selected': selected}

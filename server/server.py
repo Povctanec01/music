@@ -19,6 +19,8 @@ import tempfile
 import sqlite3
 import secrets
 import uuid
+from http.cookies import SimpleCookie
+import accounts
 from email import policy
 from email.parser import BytesHeaderParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +37,7 @@ CACHE_TTL_SEC = 30
 API_TOKEN = os.environ.get("MUSIC_API_TOKEN", "")
 TOKEN_FILE = os.environ.get("MUSIC_API_TOKEN_FILE", "")
 ALLOWED_ORIGINS = {value.strip() for value in os.environ.get("MUSIC_ALLOWED_ORIGINS", "").split(",") if value.strip()}
+AUTH_ENABLED = os.environ.get("MUSIC_AUTH_ENABLED", "1") != "0"
 _file_lock = threading.RLock()
 
 _cache: tuple[float, list[dict]] | None = None
@@ -130,7 +133,8 @@ def list_library(force: bool = False) -> list[dict]:
                 try:
                     rel = path.relative_to(MUSIC_DIR).as_posix()
                     stat = path.stat()
-                    path.resolve().relative_to(MUSIC_DIR)
+                    if path.resolve().relative_to(MUSIC_DIR).as_posix() != rel:
+                        continue
                 except (OSError, ValueError):
                     continue
                 cached_metadata = _metadata_cache.get(rel)
@@ -502,8 +506,8 @@ def clear_sidecar_art(relative: str) -> None:
         pass
 
 
-def refresh_library_art(force_sidecar: bool = True) -> dict:
-    files = list_library(force=True)
+def refresh_library_art(force_sidecar: bool = True, files: list[dict] | None = None) -> dict:
+    files = list_library(force=True) if files is None else files
     refreshed = 0
     missing = 0
     for entry in files:
@@ -755,11 +759,104 @@ def restore_trash(identifier: str) -> str:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def _session_token(self):
+        authorization = self.headers.get("Authorization", "")
+        if authorization.startswith("Bearer "):
+            return authorization[7:]
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return ""
+        return cookie["music_session"].value if "music_session" in cookie else ""
+
+    def _account_routes(self):
+        path = urllib.parse.urlparse(self.path).path
+        self.user = accounts.session_user(MUSIC_DIR, self._session_token()) if AUTH_ENABLED else None
+        if path.startswith("/api/auth/"):
+            try:
+                if self.command == "GET" and path == "/api/auth/me":
+                    self._json(200 if self.user else 401, {"user": self.user})
+                elif self.command == "POST" and path in {"/api/auth/login", "/api/auth/register", "/api/auth/logout"}:
+                    if not self._origin_allowed():
+                        raise accounts.AccountError(403, "Origin is not allowed")
+                    body = self._read_json()
+                    if path.endswith("/logout"):
+                        accounts.logout(MUSIC_DIR, self._session_token())
+                        self.session_cookie = "music_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                        self._json(200, {"ok": True})
+                    else:
+                        user, token = accounts.sign_in(MUSIC_DIR, body.get("username"), body.get("password"), path.endswith("/register"), self.client_address[0])
+                        self.session_cookie = f"music_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
+                        self._json(200, {"user": user, "token": token})
+                else:
+                    self._json(404, {"error": "not found"})
+            except accounts.AccountError as exc:
+                self.close_connection = True
+                self._json(exc.status, {"error": exc.message})
+            return True
+        protected = path.startswith(("/api/", "/files/")) and path not in {"/api/health", "/api/releases/latest", "/api/apk/latest"}
+        if AUTH_ENABLED and protected and not self.user:
+            self.close_connection = True
+            self._json(401, {"error": "Войдите в аккаунт"})
+            return True
+        if AUTH_ENABLED and path == "/api/shares":
+            try:
+                if self.command == "GET":
+                    relative = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("path", [""])[0]
+                    recipients = None
+                elif self.command == "POST" and self._origin_allowed():
+                    body = self._read_json()
+                    relative, recipients = body.get("path", ""), body.get("selected", [])
+                else:
+                    raise accounts.AccountError(403, "Forbidden")
+                if not isinstance(relative, str) or safe_file(relative) is None or safe_file(relative).relative_to(MUSIC_DIR).as_posix() != relative:
+                    raise accounts.AccountError(404, "Трек не найден")
+                self._json(200, accounts.shares(MUSIC_DIR, self.user, relative, recipients))
+            except accounts.AccountError as exc:
+                self.close_connection = True
+                self._json(exc.status, {"error": exc.message})
+            return True
+        return False
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 65536:
+                raise ValueError()
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError()
+            return body
+        except (ValueError, UnicodeError):
+            raise accounts.AccountError(400, "Некорректный запрос")
+
+    def _visible_files(self, force=False):
+        files = list_library(force=force)
+        return accounts.library(MUSIC_DIR, self.user, files) if AUTH_ENABLED else files
+
+    def _allowed_track(self, relative, manage=False):
+        if not AUTH_ENABLED:
+            return True
+        # Resolve before checking ownership, rejecting aliases and symlink escapes.
+        target = safe_file(relative)
+        allowed = target is not None and target.resolve().relative_to(MUSIC_DIR).as_posix() == relative
+        allowed = allowed and (accounts.can_manage(self.user, relative) if manage else accounts.visible(MUSIC_DIR, self.user, relative))
+        if not allowed:
+            self._json(404, {"error": "Трек не найден или недоступен"})
+        return allowed
+
     def _origin_allowed(self) -> bool:
         origin = self.headers.get("Origin")
         return not origin or origin == self._base_url() or origin in ALLOWED_ORIGINS
 
     def _require_write_auth(self) -> bool:
+        if AUTH_ENABLED:
+            if self.user and self._origin_allowed():
+                return True
+            self.close_connection = True
+            self._json(401, {"error": "Войдите в аккаунт"})
+            return False
         token = write_token()
         if not token:
             self.close_connection = True
@@ -792,22 +889,24 @@ class Handler(BaseHTTPRequestHandler):
         print("%s - %s" % (self.address_string(), fmt % args))
 
     def do_GET(self) -> None:
+        if self._account_routes():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if path in {"/api/art/refresh", "/api/art/prefetch", "/api/library/refresh", "/api/trash"} and not self._require_write_auth():
             return
         if path == "/api/trash":
-            self._json(200, {"files": trash_entries()})
+            self._json(200, {"files": [e for e in trash_entries() if not AUTH_ENABLED or accounts.can_manage(self.user, e["path"])]})
             return
         if path == "/api/health":
             self._json(200, {"status": "ok"})
             return
         if path == "/api/library":
-            self._json(200, {"files": list_library()})
+            self._json(200, {"files": self._visible_files()})
             return
         if path == "/api/library/refresh":
             invalidate_cache()
-            self._json(200, {"files": list_library(force=True)})
+            self._json(200, {"files": self._visible_files(force=True)})
             return
         if path == "/api/releases/latest":
             repo = urllib.parse.parse_qs(parsed.query).get("repo", [""])[0].strip()
@@ -848,13 +947,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/art/refresh":
             try:
-                self._json(200, refresh_library_art(force_sidecar=True))
+                self._json(200, refresh_library_art(force_sidecar=True, files=self._visible_files()))
             except Exception as exc:
                 self._json(500, {"error": str(exc)})
             return
         if path == "/api/art/prefetch":
             try:
-                files = list_library(force=True)
+                files = self._visible_files(force=True)
                 schedule_art_prefetch(files, force=False)
                 ready = sum(1 for item in files if item.get("hasArt"))
                 self._json(
@@ -895,11 +994,16 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_POST(self) -> None:
+        if self._account_routes():
+            return
         if not self._require_write_auth():
             return
         parsed = urllib.parse.urlparse(self.path)
         match = re.fullmatch(r"/api/trash/([a-f0-9]{32})/restore", parsed.path)
         if match:
+            if AUTH_ENABLED and not any(e["id"] == match[1] and accounts.can_manage(self.user, e["path"]) for e in trash_entries()):
+                self._json(404, {"error": "Trash entry not found"})
+                return
             try:
                 with _file_lock:
                     relative = restore_trash(match[1])
@@ -923,10 +1027,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError("paths must be an array of strings")
                 force = bool(body.get("force"))
+                if AUTH_ENABLED and any(not accounts.visible(MUSIC_DIR, self.user, path) for path in paths):
+                    self._json(404, {"error": "Track not found"})
+                    return
                 if paths:
                     self._json(200, prefetch_art_for_paths(paths, force=force))
                 else:
-                    files = list_library(force=True)
+                    files = self._visible_files(force=True)
                     schedule_art_prefetch(files, force=force)
                     ready = sum(1 for item in files if item.get("hasArt"))
                     self._json(
@@ -946,6 +1053,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_DELETE(self) -> None:
+        if self._account_routes():
+            return
         if not self._require_write_auth():
             return
         parsed = urllib.parse.urlparse(self.path)
@@ -955,6 +1064,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def _delete_file(self, relative: str) -> None:
+        if not self._allowed_track(relative, manage=True):
+            return
         target = safe_file(relative)
         if target is None:
             self._json(404, {"error": "file not found"})
@@ -973,6 +1084,9 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(payload).encode("utf-8")
         self.send_response(code)
         self._send_cors_headers()
+        if getattr(self, "session_cookie", None):
+            self.send_header("Set-Cookie", self.session_cookie)
+            self.session_cookie = None
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -984,9 +1098,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") and self._origin_allowed():
             self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
             self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Credentials", "true")
         self.send_header("Access-Control-Expose-Headers", "Content-Length, Content-Range")
 
     def _send_art(self, relative: str) -> None:
+        if not self._allowed_track(relative, manage=False):
+            return
         resolved = resolve_art(relative)
         if resolved is None:
             self._json(404, {"error": "cover not found"})
@@ -996,12 +1113,14 @@ class Handler(BaseHTTPRequestHandler):
         self._send_cors_headers()
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "public, max-age=86400")
+        self.send_header("Cache-Control", "private, no-store")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(payload)
 
     def _send_file(self, relative: str) -> None:
+        if not self._allowed_track(relative, manage=False):
+            return
         target = safe_file(relative)
         if target is None:
             self._json(404, {"error": "file not found"})
@@ -1048,6 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self._send_cors_headers()
         self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == 206:
@@ -1123,7 +1243,19 @@ class Handler(BaseHTTPRequestHandler):
     def _upload_files(self, query: str) -> None:
         params = urllib.parse.parse_qs(query)
         relative_dir = params.get("path", [""])[0]
+        if AUTH_ENABLED:
+            prefix = "users/" + self.user["id"]
+            if relative_dir.startswith(prefix + "/") or relative_dir == prefix:
+                relative_dir = relative_dir[len(prefix):].lstrip("/")
+            if any(part in {"..", "."} or part.startswith(".") for part in relative_dir.replace("\\", "/").split("/") if part):
+                raise ValueError("Invalid folder")
+            relative_dir = prefix + ("/" + relative_dir if relative_dir else "")
         target_dir = safe_directory(relative_dir)
+        if AUTH_ENABLED and target_dir is not None:
+            try:
+                target_dir.relative_to(MUSIC_DIR / "users" / self.user["id"])
+            except ValueError:
+                raise ValueError("Invalid personal folder")
         if target_dir is None:
             self.close_connection = True
             self._json(400, {"error": "invalid upload path"})
@@ -1149,7 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             destination = (target_dir / filename).resolve()
             try:
-                destination.relative_to(MUSIC_DIR)
+                destination.relative_to(MUSIC_DIR / "users" / self.user["id"] if AUTH_ENABLED else MUSIC_DIR)
             except ValueError:
                 continue
             staged = target_dir / f".upload-{uuid.uuid4().hex}"

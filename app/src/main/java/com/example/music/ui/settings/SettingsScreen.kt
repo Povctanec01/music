@@ -63,6 +63,12 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
+    val accountName by viewModel.accountName.collectAsStateWithLifecycle()
+    val accountBusy by viewModel.accountBusy.collectAsStateWithLifecycle()
+    val accountMessage by viewModel.accountMessage.collectAsStateWithLifecycle()
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var register by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
@@ -105,6 +111,23 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
                 .padding(horizontal = 16.dp)
                 .verticalScroll(scrollState, enabled = draggingIndex == null),
         ) {
+            ElevatedCard(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Аккаунт и личная библиотека", style = MaterialTheme.typography.titleMedium)
+                    if (accountName.isNotBlank()) {
+                        Text("Вы вошли как $accountName")
+                        OutlinedButton(onClick = viewModel::signOut, enabled = !accountBusy) { Text("Выйти") }
+                    } else {
+                        OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Логин") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Пароль (от 8 символов)") }, singleLine = true, visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                        Text("Логин: 3–32 латинских буквы, цифры, _ или -.")
+                        Button(onClick = { viewModel.signIn(username, password, register); password = "" }, enabled = !accountBusy && username.isNotBlank() && password.isNotBlank()) { Text(if (register) "Зарегистрироваться" else "Войти") }
+                        OutlinedButton(onClick = { register = !register }, enabled = !accountBusy) { Text(if (register) "Уже есть аккаунт" else "Создать аккаунт") }
+                    }
+                    if (accountMessage.isNotBlank()) Text(accountMessage)
+                    Text("Новые загрузки личные. Общая коллекция доступна всем после входа. Синхронизация показывает только доступные вам треки.")
+                }
+            }
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Локальная папка", style = MaterialTheme.typography.titleMedium)
@@ -123,13 +146,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text("Пинг сервера", style = MaterialTheme.typography.titleMedium)
-                    OutlinedTextField(
-                        value = state.apiToken,
-                        onValueChange = viewModel::setServerToken,
-                        label = { Text("Ключ доступа сервера") },
-                        visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    )
+
                     Text(
                         "При открытии настроек серверы проверяются автоматически.",
                         style = MaterialTheme.typography.bodySmall,
@@ -140,7 +157,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
                         value = lan,
                         onValueChange = { lan = it },
                         label = { Text("LAN URL") },
-                        placeholder = { Text("http://192.168.1.80:8080") },
+                        placeholder = { Text("http://192.168.1.76:8080") },
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(top = 8.dp),

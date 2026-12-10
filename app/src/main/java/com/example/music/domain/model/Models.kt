@@ -42,6 +42,9 @@ data class RemoteFile(
     val hasArt: Boolean = false,
     val sha256: String? = null,
     val version: String? = null,
+    val access: String = "common",
+    val ownerName: String = "",
+    val canManage: Boolean = false,
 )
 
 enum class DownloadStatus {

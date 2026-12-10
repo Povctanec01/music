@@ -1,6 +1,9 @@
 export type TrackSource = 'local' | 'remote'
 
 export type MusicTrack = {
+  access?: 'mine' | 'shared' | 'common'
+  ownerName?: string
+  canManage?: boolean
   id: string
   title: string
   artist: string

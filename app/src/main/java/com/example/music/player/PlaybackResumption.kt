@@ -1,6 +1,7 @@
 package com.example.music.player
 
 import androidx.media3.session.MediaSession
+import kotlinx.coroutines.flow.first
 import com.example.music.data.preferences.AppPreferences
 
 /** Restore directly from disk, without waiting for the Activity or a network scan. */
@@ -8,7 +9,8 @@ import com.example.music.data.preferences.AppPreferences
 internal suspend fun AppPreferences.resumptionPlaylist(): MediaSession.MediaItemsWithStartPosition {
     val snapshot = playbackSnapshot()
     val folder = folderUriOnce() ?: throw IllegalStateException("Не выбрана музыкальная папка")
-    val byId = cachedTracks(folder).associateBy { it.id }
+    val access = accountAccess.first()
+    val byId = cachedTracks(folder).filter { com.example.music.domain.visibleToAccount(it.relativePath, access.first, access.second) }.associateBy { it.id }
     val tracks = snapshot.queueIds.mapNotNull { byId[it] }
     if (tracks.isEmpty()) throw IllegalStateException("Сохранённая очередь пуста")
     val index = restoredQueueIndex(snapshot.queueIds, snapshot.index, snapshot.mediaId, byId.keys)

@@ -4,13 +4,14 @@ import { BrowserRouter } from 'react-router-dom'
 import { registerSW } from 'virtual:pwa-register'
 import './index.css'
 import App from './App.tsx'
+import { AccountGate } from './Accounts'
 
 registerSW({ immediate: true })
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>
-      <App />
+      <AccountGate><App /></AccountGate>
     </BrowserRouter>
   </StrictMode>,
 )

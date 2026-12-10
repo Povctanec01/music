@@ -13,6 +13,7 @@ fi
 chown root:music /etc/music-api/token
 chmod 0640 /etc/music-api/token
 install -m 0644 "$script_dir/server.py" /opt/music-server/server.py
+install -m 0644 "$script_dir/accounts.py" /opt/music-server/accounts.py
 install -m 0644 "$script_dir/music-api.service" /etc/systemd/system/music-api.service
 # Existing audio remains in place. Grant the service group access without following symlinks.
 find /srv/music -type d -exec chgrp music {} + -exec chmod g+rwx {} +
@@ -24,4 +25,4 @@ fi
 systemctl daemon-reload
 systemctl enable --now music-api
 systemctl restart music-api
-echo 'Installed. Enter the server token in Android/web settings; it is stored in /etc/music-api/token.'
+echo 'Installed. Open the website to register an account. Existing music is shared with all signed-in users.'

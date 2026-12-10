@@ -511,6 +511,8 @@ private fun TrackRow(
     onPlayNext: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    var sharing by remember { mutableStateOf(false) }
+    if (sharing) com.example.music.ui.sync.TrackSharingDialog(track.relativePath) { sharing = false }
     var menu by remember { mutableStateOf(false) }
     Surface(
         modifier = Modifier
@@ -564,6 +566,10 @@ private fun TrackRow(
                                     onPlayNext()
                                     menu = false
                                 },
+                            )
+                            if (track.relativePath.startsWith("users/")) DropdownMenuItem(
+                                text = { Text("Поделиться треком") },
+                                onClick = { sharing = true; menu = false },
                             )
                             DropdownMenuItem(
                                 text = { Text("Удалить с телефона") },

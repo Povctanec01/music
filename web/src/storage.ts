@@ -8,9 +8,15 @@ const LIBRARY_TAB_KEY = 'music-web-library-tab'
 const SORT_MODE_KEY = 'music-web-sort-mode'
 const DEFAULT_GITHUB_REPO = 'Povctanec01/music'
 
+let storageUser = ''
+export function setStorageUser(id: string) { storageUser = id }
+function scopedKey(key: string) {
+  return storageUser && ![SERVER_URL_KEY, GITHUB_REPO_KEY].includes(key) ? `${key}:user:${storageUser}` : key
+}
+
 export function readStorage(key: string): string | null {
   try {
-    return localStorage.getItem(key)
+    return localStorage.getItem(scopedKey(key))
   } catch {
     return null
   }
@@ -18,7 +24,7 @@ export function readStorage(key: string): string | null {
 
 export function writeStorage(key: string, value: string) {
   try {
-    localStorage.setItem(key, value)
+    localStorage.setItem(scopedKey(key), value)
   } catch {
     // Playback remains usable when storage is blocked or full.
   }
