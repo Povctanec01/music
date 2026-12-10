@@ -25,4 +25,4 @@ fi
 systemctl daemon-reload
 systemctl enable --now music-api
 systemctl restart music-api
-echo 'Installed. Open the website to register an account. Existing music is shared with all signed-in users.'
+echo 'Installed. Open the website to register an account. Existing music belongs to the first administrator; other users see only their uploads and shared tracks.'

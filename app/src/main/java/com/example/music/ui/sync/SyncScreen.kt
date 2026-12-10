@@ -204,7 +204,7 @@ fun SyncScreen(viewModel: SyncViewModel = viewModel()) {
                             Text(file.path.substringAfterLast('/'), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         },
                         supportingContent = {
-                            Text("${when(file.access) { "mine" -> "Моя музыка"; "shared" -> "От ${file.ownerName}"; else -> "Общая коллекция" }} • ${formatBytes(file.size)}")
+                            Text("${when(file.access) { "mine" -> "Моя музыка"; "shared" -> "От ${file.ownerName}"; else -> "Доступный трек" }} • ${formatBytes(file.size)}")
                         },
                         trailingContent = { if (file.access == "mine") TextButton(onClick = { sharing = file.path }) { Text("Поделиться") } },
                         leadingContent = {

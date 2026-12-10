@@ -112,6 +112,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 container.downloadManager.cancel()
                 container.playbackController.clearQueue()
                 preferences.setAccount(result.token, result.user?.username.orEmpty(), result.user?.id.orEmpty())
+                val files = server.library(endpoint.baseUrl)
+                preferences.rememberAccess(result.token, files.map { it.path })
                 accountMessage.value = "Вход выполнен"
             } catch (e: Exception) { accountMessage.value = e.message ?: "Ошибка входа" }
             finally { accountBusy.value = false }

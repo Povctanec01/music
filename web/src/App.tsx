@@ -597,7 +597,7 @@ function App() {
           </div>
         )}
 
-        <div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной'],['common','Общая коллекция']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>
+        <div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>
       <Routes>
           <Route
             path="/"

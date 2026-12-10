@@ -104,7 +104,7 @@ def can_manage(user, path):
 def visible(root, user, path):
     if not user or any(p in {'', '.', '..'} or p.startswith('.') for p in path.split('/')):
         return False
-    if owner(path) is None or owner(path) == user['id']:
+    if owner(path) == user['id'] or (owner(path) is None and user['admin']):
         return True
     with database(root) as db:
         return db.execute('SELECT 1 FROM shares WHERE path=? AND user_id=?', (path, user['id'])).fetchone() is not None
@@ -114,13 +114,15 @@ def library(root, user, files):
     with database(root) as db:
         granted = {r[0] for r in db.execute('SELECT path FROM shares WHERE user_id=?', (user['id'],))}
         names = {r['id']: r['username'] for r in db.execute('SELECT id, username FROM users')}
-    return [{**f, 'access': 'common' if owner(f['path']) is None else 'mine' if owner(f['path']) == user['id'] else 'shared',
-             'ownerName': names.get(owner(f['path']), ''), 'canManage': can_manage(user, f['path'])}
-            for f in files if owner(f['path']) in (None, user['id']) or f['path'] in granted]
+        administrator = db.execute('SELECT username FROM users WHERE admin=1 LIMIT 1').fetchone()
+    return [{**f, 'access': 'mine' if can_manage(user, f['path']) else 'shared',
+             'ownerName': names.get(owner(f['path']), administrator['username'] if administrator and owner(f['path']) is None else ''),
+             'canManage': can_manage(user, f['path'])}
+            for f in files if can_manage(user, f['path']) or f['path'] in granted]
 
 
 def shares(root, user, path, recipients=None):
-    if owner(path) != user['id']:
+    if not can_manage(user, path):
         raise AccountError(403, 'Делиться треком может только его владелец')
     with database(root) as db:
         users = [dict(r) for r in db.execute('SELECT id,username FROM users WHERE id!=? ORDER BY username', (user['id'],))]

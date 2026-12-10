@@ -6,6 +6,8 @@ import org.junit.Test
 class AccountLibraryTest {
     @Test fun ownAndCommonDownloadsStaySeparateFromOtherAccounts() {
         assertTrue(visibleToAccount("common.mp3", "", emptySet()))
+        assertFalse(visibleToAccount("common.mp3", "bob", emptySet()))
+        assertTrue(visibleToAccount("common.mp3", "bob", setOf("common.mp3")))
         assertTrue(visibleToAccount("users/alice/song.mp3", "alice", emptySet()))
         assertFalse(visibleToAccount("users/alice/song.mp3", "bob", emptySet()))
         assertFalse(visibleToAccount("users/alice/song.mp3", "", emptySet()))

@@ -38,7 +38,7 @@ export function AccountGate({ children }: { children: ReactNode }) {
     finally { setBusy(false) }
   }}>
     <h1>Music</h1><h2>{register ? 'Создать аккаунт' : 'Войти в библиотеку'}</h2>
-    <p>Личная музыка, общая коллекция и треки, которыми с вами поделились.</p>
+    <p>Ваша музыка и треки, которыми с вами поделились.</p>
     <label>Логин<input required autoComplete="username" value={username} maxLength={32} onChange={e => setUsername(e.target.value)} /></label>
     <label>Пароль<input required type="password" autoComplete={register ? 'new-password' : 'current-password'} minLength={register ? 8 : 1} value={password} onChange={e => setPassword(e.target.value)} /></label>
     {register && <small>Логин: 3–32 латинских буквы, цифры, _ или -. Пароль: от 8 символов.</small>}

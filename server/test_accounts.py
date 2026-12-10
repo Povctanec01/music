@@ -69,7 +69,8 @@ class AccountsTests(unittest.TestCase):
             self.assertIn(self.request('GET', '/api/art/' + path, token=token)[0], (401, 404))
         for user in [self.alice, self.bob]:
             files = json.loads(self.request('GET', '/api/library', token=user['token'])[2])['files']
-            self.assertTrue(any(f['access'] == 'common' for f in files))
+            self.assertFalse(any(f['access'] == 'common' for f in files))
+            self.assertEqual(any(f['path'] == 'трек %.mp3' for f in files), user is self.alice)
             self.assertEqual(any(f['path'] == path for f in files), user is self.alice)
         body = {'path': path, 'selected': [self.bob['user']['id']]}
         self.assertEqual(self.request('POST', '/api/shares', body, self.bob['token'])[0], 403)
@@ -97,6 +98,26 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(json.loads(self.request('GET', '/api/trash', token=self.bob['token'])[2])['files'], [])
         self.assertEqual(self.request('POST', '/api/trash/' + trash + '/restore', {}, self.bob['token'])[0], 404)
         self.assertEqual(self.request('POST', '/api/trash/' + trash + '/restore', {}, self.alice['token'])[0], 200)
+
+    def test_existing_collection_is_admin_private_and_can_be_shared_without_moving(self):
+        path = 'трек %.mp3'
+        url = '/files/' + server.urllib.parse.quote(path)
+        art = '/api/art/' + server.urllib.parse.quote(path)
+        self.assertEqual(json.loads(self.request('GET', '/api/library', token=self.bob['token'])[2])['files'], [])
+        self.assertEqual(self.request('GET', url, token=self.alice['token'])[2], b'0123456789')
+        self.assertEqual(self.request('GET', url, token=self.bob['token'])[0], 404)
+        self.assertEqual(self.request('HEAD', url, token=self.bob['token'])[0], 404)
+        self.assertEqual(self.request('GET', art, token=self.bob['token'])[0], 404)
+        self.assertEqual(self.request('POST', '/api/shares', {'path': path, 'selected': [self.bob['user']['id']]}, self.alice['token'])[0], 200)
+        files = json.loads(self.request('GET', '/api/library', token=self.bob['token'])[2])['files']
+        self.assertEqual([f['path'] for f in files], [path])
+        self.assertEqual(files[0]['access'], 'shared')
+        self.assertFalse(files[0]['canManage'])
+        self.assertEqual(self.request('GET', url, token=self.bob['token'])[2], b'0123456789')
+        self.assertEqual(self.request('DELETE', '/api/file/' + server.urllib.parse.quote(path), token=self.bob['token'])[0], 404)
+        self.assertEqual(self.request('POST', '/api/shares', {'path': path, 'selected': []}, self.alice['token'])[0], 200)
+        self.assertEqual(self.request('GET', url, token=self.bob['token'])[0], 404)
+        self.assertTrue((server.MUSIC_DIR / path).is_file())
 
     def test_csrf_invalid_registration_and_rate_limit(self):
         self.assertEqual(self.request('POST', '/api/auth/login', {}, headers={'Origin': 'http://evil.example'})[0], 403)
