@@ -27,6 +27,8 @@ import { TrimPage } from './TrimPage'
 import { TrackArt } from './TrackArt'
 import { authorizedFetch, uploadAudio } from './api'
 import { ShareButton } from './Accounts'
+import { PlaylistButton, PlaylistsPage } from './Playlists'
+import { VolumeControl } from './VolumeControl'
 import { TrashPanel } from './TrashPanel'
 import { registerMediaActions, updateMediaMetadata, updateMediaPlayback, updateMediaPosition } from './mediaSession'
 import { emptyQueue, selectedQueue, enqueueNext, hasPriorityNext, advanceQueue, selectQueuedTrack, removeQueuedTrack, type PlaybackQueue } from './playbackQueue'
@@ -49,6 +51,7 @@ function App() {
   const [latestRelease, setLatestRelease] = useState<ReleaseInfo | null>(null)
   const [status, setStatus] = useState('Загружаю библиотеку с Orange Pi…')
   const [uploadDir, setUploadDir] = useState('')
+  const [playlistPool, setPlaylistPool] = useState<string[] | null>(null)
   const [accessFilter, setAccessFilter] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [libraryTab, setLibraryTab] = useState<LibraryTab>(() => {
@@ -67,8 +70,15 @@ function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const loudnessRef = useRef<LoudnessController | null>(null)
   const playerBarRef = useRef<HTMLElement | null>(null)
+  const mainColumnRef = useRef<HTMLDivElement | null>(null)
   const recentShuffleIdsRef = useRef<string[]>([])
   const location = useLocation()
+  useEffect(() => { mainColumnRef.current?.scrollTo({ top: 0 }) }, [location.pathname])
+  useEffect(() => {
+    if (!status || lastDeletedId) return
+    const timer = window.setTimeout(() => setStatus(''), 5000)
+    return () => window.clearTimeout(timer)
+  }, [status, lastDeletedId])
   const lastTrackedPosition = useRef(0)
   const pendingListenedMs = useRef(0)
   const sections = useMemo(
@@ -84,7 +94,8 @@ function App() {
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] : null
   const currentId = currentTrack?.id ?? null
   const hasTrack = currentTrack !== null
-  const canGoNext = hasTrack && (hasPriorityNext(playbackQueue) || (shuffle ? (remoteTracks.length || queue.length) > 1 : currentIndex < queue.length - 1))
+  const shuffleCandidates = playlistPool === null ? (remoteTracks.length ? remoteTracks : queue) : remoteTracks.filter(track => playlistPool.includes(track.id))
+  const canGoNext = hasTrack && (hasPriorityNext(playbackQueue) || (shuffle ? shuffleCandidates.length > 1 : currentIndex < queue.length - 1))
   const canGoPrevious = hasTrack && (shuffle ? recentShuffleIdsRef.current.length >= 2 : currentIndex > 0)
 
   const mediaPlay = useEffectEvent(() => resumePlayback())
@@ -401,8 +412,10 @@ function App() {
     }
   }
 
-  function playSelection(track: MusicTrack, tracks: MusicTrack[]) {
-    const pool = shuffle && remoteTracks.length > tracks.length ? remoteTracks : tracks
+  function playSelection(track: MusicTrack, tracks: MusicTrack[], playlist = false) {
+    setPlaylistPool(playlist ? tracks.map(item => item.id) : null)
+    if (playlist) recentShuffleIdsRef.current = []
+    const pool = !playlist && shuffle && remoteTracks.length > tracks.length ? remoteTracks : tracks
     setPlaybackQueue(selectedQueue(pool, track))
     rememberShuffleId(track.id)
     if (currentId === track.id) setPlaybackRevision((value) => value + 1)
@@ -458,7 +471,7 @@ function App() {
       return
     }
     if (shuffle) {
-      const pool = remoteTracks.length ? remoteTracks : queue
+      const pool = shuffleCandidates
       const next = pickWeightedShuffle(pool, behavior, favorites, recentShuffleIdsRef.current.slice(-8))
       if (!next) {
         setPlaybackQueue((current) => ({ ...current, index: -1 }))
@@ -539,6 +552,9 @@ function App() {
             <span className="nav-icon">☁️</span>
             Синк
           </NavLink>
+          <NavLink to="/playlists" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+            <span className="nav-icon">☷</span>Плейлисты
+          </NavLink>
           <NavLink to="/trim" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <span className="nav-icon">✂️</span>
             Редактор
@@ -566,7 +582,7 @@ function App() {
         </div>
       </aside>
 
-      <div className="main-column">
+      <div className="main-column" ref={mainColumnRef}>
         <header className="page-header">
           <div>
             <h1>{pageMeta.title}</h1>
@@ -597,7 +613,8 @@ function App() {
           </div>
         )}
 
-        <div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>
+        {(location.pathname === '/' || location.pathname === '/sync') && (<div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>)}
+
       <Routes>
           <Route
             path="/"
@@ -646,12 +663,16 @@ function App() {
               />
             }
           />
+          <Route path="/playlists" element={<PlaylistsPage tracks={remoteTracks} onPlay={(track, tracks) => playSelection(track, tracks, true)} renderTrack={(track, tracks) => <TrackRow track={track} sortMode={sortMode} active={currentId === track.id} favorite={favorites.has(track.id)} onPlay={() => playSelection(track, tracks, true)} onPlayNext={() => playTrackNext(track)} onToggleFavorite={() => toggleFavorite(track.id)} />} />} />
           <Route
             path="/trim"
             element={
               <TrimPage
                 key={serverUrl}
                 serverUrl={serverUrl}
+                volume={volume}
+                onVolumeChange={setVolume}
+                onPreviewPlay={() => audioRef.current?.pause()}
                 tracks={remoteTracks}
                 loadingLibrary={loadingRemote}
                 uploadDir={uploadDir}
@@ -668,6 +689,8 @@ function App() {
                 serverUrl={serverUrl}
                 githubRepo={githubRepo}
                 latestRelease={latestRelease}
+                volume={volume}
+                onVolumeChange={setVolume}
                 loudnessNormalize={loudnessNormalize}
                 serverOnline={serverOnline}
                 onServerUrlChange={setServerUrl}
@@ -691,7 +714,10 @@ function App() {
           <span className="nav-icon">☁️</span>
           Синк
         </NavLink>
-        <NavLink to="/trim" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+        <NavLink to="/playlists" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+            <span className="nav-icon">☷</span>Плейлисты
+          </NavLink>
+          <NavLink to="/trim" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
           <span className="nav-icon">✂️</span>
           Редактор
         </NavLink>
@@ -758,20 +784,7 @@ function App() {
               />
               <span>{formatDuration(durationMs)}</span>
             </div>
-            <div className="volume-wrap" title="Громкость">
-              <span aria-hidden="true">🔊</span>
-              <input
-                className="volumebar"
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={volume}
-                onChange={(event) => setVolume(Number(event.target.value))}
-                aria-label="Громкость"
-              />
-              <span>{Math.round(volume * 100)}%</span>
-            </div>
+            <VolumeControl value={volume} onChange={setVolume} />
           </div>
         </footer>
       ) : null}
@@ -1142,6 +1155,8 @@ function SettingsPage(props: {
   serverUrl: string
   githubRepo: string
   latestRelease: ReleaseInfo | null
+  volume: number
+  onVolumeChange: (value: number) => void
   loudnessNormalize: boolean
   serverOnline: boolean | null
   onServerUrlChange: (value: string) => void
@@ -1156,6 +1171,8 @@ function SettingsPage(props: {
     githubRepo,
     latestRelease,
     loudnessNormalize,
+    volume,
+    onVolumeChange,
     serverOnline,
     onServerUrlChange,
     onGithubRepoChange,
@@ -1164,8 +1181,7 @@ function SettingsPage(props: {
     onRefresh,
     onRefreshRelease,
   } = props
-  const hasDirectoryPicker =
-    typeof (window as Window & { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function'
+
 
 
   useEffect(() => {
@@ -1253,6 +1269,8 @@ function SettingsPage(props: {
             <h2>Громкость</h2>
           </div>
         </div>
+        <VolumeControl value={volume} onChange={onVolumeChange} />
+        <p className="subtitle">Точное значение можно ввести в процентах. Кнопки − и + меняют громкость на 0,1%.</p>
         <label className="toggle-row">
           <span>
             <strong>Выравнивать громкость</strong>
@@ -1268,19 +1286,7 @@ function SettingsPage(props: {
 
       <TrashPanel key={serverUrl} serverUrl={serverUrl} onRestored={onRefresh} />
 
-      <article className="panel">
-        <div className="section-heading">
-          <div>
-            <p className="eyebrow">Браузер</p>
-            <h2>Возможности</h2>
-          </div>
-        </div>
-        <div className="caps">
-          <StatCard label="Выбор папки" value={hasDirectoryPicker ? 'Да' : 'Импорт'} />
-          <StatCard label="PWA" value="Да" />
-          <StatCard label="Upload" value="Да" />
-        </div>
-      </article>
+
     </section>
   )
 }
@@ -1417,6 +1423,7 @@ function TrackCard(props: {
       <div className="card-footer">
         <PlayNextButton track={track} onClick={onPlayNext} />
         <ShareButton track={track} />
+        <PlaylistButton track={track} />
         <button
           type="button"
           className={`favorite plain ${favorite ? 'is-favorite' : ''}`}
@@ -1463,6 +1470,7 @@ function TrackRow(props: {
       </button>
       <PlayNextButton track={track} onClick={onPlayNext} />
         <ShareButton track={track} />
+        <PlaylistButton track={track} />
       <button type="button" className={`favorite plain ${favorite ? 'is-favorite' : ''}`} onClick={onToggleFavorite}>
         {favorite ? '♥' : '♡'}
       </button>
@@ -1478,16 +1486,8 @@ function PlayNextButton({ track, onClick }: { track: MusicTrack; onClick: () => 
   </button>
 }
 
-function StatCard(props: { label: string; value: string }) {
-  return (
-    <div className="stat-card">
-      <strong>{props.value}</strong>
-      <span>{props.label}</span>
-    </div>
-  )
-}
-
 function pageTitle(pathname: string): { title: string; subtitle: string } {
+  if (pathname === '/playlists') return { title: 'Плейлисты', subtitle: 'Ваши подборки музыки' }
   switch (pathname) {
     case '/sync':
       return {
@@ -1497,7 +1497,7 @@ function pageTitle(pathname: string): { title: string; subtitle: string } {
     case '/trim':
       return {
         title: 'Редактор',
-        subtitle: 'Обрезка локального файла и загрузка WAV на Orange Pi.',
+        subtitle: 'Обрезка треков из вашей библиотеки и сохранение результата.',
       }
     case '/settings':
       return {

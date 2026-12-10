@@ -7,6 +7,9 @@ import { uploadAudio } from './api'
 
 type Props = {
   serverUrl: string
+  volume: number
+  onPreviewPlay: () => void
+  onVolumeChange: (value: number) => void
   tracks: MusicTrack[]
   loadingLibrary: boolean
   uploadDir: string
@@ -41,7 +44,7 @@ export function TrimPage(props: Props) {
     setDuration(track.durationMs > 0 ? track.durationMs / 1000 : 0)
     setStartSec(0)
     setEndSec(track.durationMs > 0 ? track.durationMs / 1000 : 0)
-    onStatus(`Выбран: ${track.title}`)
+    onStatus('')
   }
 
   function resetRange() {
@@ -153,6 +156,9 @@ export function TrimPage(props: Props) {
         <article className="panel trim-editor-panel">
           <WaveformTrimEditor
             key={selected.remoteUrl}
+            onPreviewPlay={props.onPreviewPlay}
+            volume={props.volume}
+            onVolumeChange={props.onVolumeChange}
             audioUrl={selected.remoteUrl}
             fileName={selected.relativePath.split('/').pop() ?? selected.title}
             duration={duration}

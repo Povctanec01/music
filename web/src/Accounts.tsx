@@ -46,7 +46,7 @@ export function AccountGate({ children }: { children: ReactNode }) {
     <button className="btn" disabled={busy}>{busy ? 'Подождите…' : register ? 'Зарегистрироваться' : 'Войти'}</button>
     <button className="btn account-switch" type="button" disabled={busy} onClick={() => { setRegister(!register); setError('') }}>{register ? 'Уже есть аккаунт? Войти' : 'Создать аккаунт'}</button>
   </form></main>
-  return <div key={user.id}><div className="account-bar"><span>{user.username}</span><button type="button" onClick={async () => {
+  return <div className="account-shell" key={user.id}><div className="account-bar"><span>{user.username}</span><button type="button" onClick={async () => {
     try { await accountRequest('auth/logout', {}); accept(null, true) } catch (e) { setError(String(e)) }
   }}>Выйти</button>{error && <span role="alert">{error}</span>}</div>{children}</div>
 }

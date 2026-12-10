@@ -800,6 +800,20 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._json(401, {"error": "Войдите в аккаунт"})
             return True
+        if AUTH_ENABLED and path == "/api/playlists":
+            try:
+                if self.command in {"GET", "HEAD"}:
+                    body = None
+                elif self.command == "POST" and self._origin_allowed():
+                    body = self._read_json()
+                else:
+                    raise accounts.AccountError(403, "Forbidden")
+                allowed = {f["path"] for f in self._visible_files()}
+                self._json(200, accounts.playlists(MUSIC_DIR, self.user, allowed, body))
+            except accounts.AccountError as exc:
+                self.close_connection = True
+                self._json(exc.status, {"error": exc.message})
+            return True
         if AUTH_ENABLED and path == "/api/shares":
             try:
                 if self.command == "GET":

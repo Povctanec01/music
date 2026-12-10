@@ -25,6 +25,9 @@ def database(root):
             CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS shares(path TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(path,user_id));
             CREATE TABLE IF NOT EXISTS attempts(address TEXT PRIMARY KEY, started INTEGER NOT NULL, count INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS playlists(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS playlist_tracks(playlist_id TEXT NOT NULL, path TEXT NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY(playlist_id,path));
         ''')
         yield db
         db.commit()
@@ -133,3 +136,49 @@ def shares(root, user, path, recipients=None):
             db.executemany('INSERT INTO shares VALUES (?,?)', [(path, i) for i in set(recipients)])
         selected = [r[0] for r in db.execute('SELECT user_id FROM shares WHERE path=?', (path,))]
     return {'users': users, 'selected': selected}
+
+
+def playlists(root, user, allowed_paths, body=None):
+    """Membership never grants access to audio: revoked/missing tracks are filtered on every read."""
+    with database(root) as db:
+        if body is not None:
+            db.execute('BEGIN IMMEDIATE')
+            action = body.get('action')
+            name = body.get('name')
+            path = body.get('path')
+            if not isinstance(action, str) or (path is not None and not isinstance(path, str)):
+                raise AccountError(400, 'Некорректное действие или трек')
+            if action in {'create', 'rename'}:
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+                    raise AccountError(400, 'Название плейлиста: от 1 до 80 символов')
+                name = name.strip()
+            if action in {'add', 'remove'} and not isinstance(path, str):
+                raise AccountError(400, 'Укажите трек')
+            if (action == 'add' or (action == 'create' and path is not None)) and path not in allowed_paths:
+                raise AccountError(404, 'Трек не найден или недоступен')
+            if action == 'create':
+                identifier = secrets.token_hex(16)
+                db.execute('INSERT INTO playlists VALUES (?,?,?)', (identifier, user['id'], name))
+                if path is not None:
+                    db.execute('INSERT INTO playlist_tracks VALUES (?,?,0)', (identifier, path))
+            else:
+                identifier = body.get('id')
+                if not isinstance(identifier, str) or not db.execute('SELECT 1 FROM playlists WHERE id=? AND user_id=?', (identifier, user['id'])).fetchone():
+                    raise AccountError(404, 'Плейлист не найден')
+                if action == 'rename':
+                    db.execute('UPDATE playlists SET name=? WHERE id=?', (name, identifier))
+                elif action == 'delete':
+                    db.execute('DELETE FROM playlist_tracks WHERE playlist_id=?', (identifier,))
+                    db.execute('DELETE FROM playlists WHERE id=?', (identifier,))
+                elif action == 'add':
+                    position = db.execute('SELECT COALESCE(MAX(position),-1)+1 FROM playlist_tracks WHERE playlist_id=?', (identifier,)).fetchone()[0]
+                    db.execute('INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)', (identifier, path, position))
+                elif action == 'remove':
+                    db.execute('DELETE FROM playlist_tracks WHERE playlist_id=? AND path=?', (identifier, path))
+                else:
+                    raise AccountError(400, 'Неизвестное действие')
+        records = []
+        for row in db.execute('SELECT id,name FROM playlists WHERE user_id=? ORDER BY name COLLATE NOCASE,id', (user['id'],)):
+            paths = [track[0] for track in db.execute('SELECT path FROM playlist_tracks WHERE playlist_id=? ORDER BY position', (row['id'],)) if track[0] in allowed_paths]
+            records.append({**dict(row), 'paths': paths})
+        return {'playlists': records}

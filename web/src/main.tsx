@@ -5,13 +5,14 @@ import { registerSW } from 'virtual:pwa-register'
 import './index.css'
 import App from './App.tsx'
 import { AccountGate } from './Accounts'
+import { PlaylistProvider } from './Playlists'
 
 registerSW({ immediate: true })
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <BrowserRouter>
-      <AccountGate><App /></AccountGate>
+      <AccountGate><PlaylistProvider><App /></PlaylistProvider></AccountGate>
     </BrowserRouter>
   </StrictMode>,
 )

@@ -29,6 +29,8 @@ multipart без устаревшего модуля `cgi`; временные �
 - `POST /api/auth/register`, `POST /api/auth/login` — `{username,password}`
 - `GET /api/auth/me`, `POST /api/auth/logout` — текущая сессия и выход
 - `GET /api/shares?path=...`, `POST /api/shares` — список пользователей и `{path,selected:[userId]}`
+- `GET /api/playlists` — личные плейлисты с доступными треками
+- `POST /api/playlists` — `{action: create|add|remove|rename|delete, id?, name?, path?}`; создание с `path` сразу добавляет трек
 
 Старый общий ключ не открывает пользовательские библиотеки. Браузер использует cookie,
 Android — токен индивидуальной сессии. Без входа API библиотеки возвращает 401.
