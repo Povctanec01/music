@@ -2,6 +2,10 @@
 .account-form, .share-dialog { width:min(460px,100%); background:#171b28; border:1px solid #343c54; border-radius:20px; padding:28px; display:flex; flex-direction:column; gap:16px; color:#e7eafa }
 .account-form label { display:flex; flex-direction:column; gap:8px }
 .account-form input { padding:12px; border-radius:8px; border:1px solid #596078; background:#090b12; color:white; font:inherit }
+.account-form .account-switch { min-height:44px; background:#26314d; border:1px solid #7089c4; color:#d5e0ff; font:inherit; font-weight:600; cursor:pointer }
+.account-form .account-switch:hover:not(:disabled) { background:#334367 }
+.account-form .account-switch:focus-visible { outline:3px solid #9db9ff; outline-offset:3px }
+.account-form .account-switch:disabled { opacity:.6; cursor:wait }
 .account-bar { position:sticky; top:0; z-index:100; display:flex; justify-content:flex-end; gap:16px; align-items:center; padding:8px 20px; background:#151927; color:#e7eafa }
 .account-bar button { padding:6px 12px; border-radius:8px; cursor:pointer }
 .account-overlay { position:fixed; inset:0; z-index:200; background:#000b; display:grid; place-items:center; padding:20px; cursor:default; text-align:left }
