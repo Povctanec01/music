@@ -28,6 +28,8 @@ def database(root):
             CREATE TABLE IF NOT EXISTS playlists(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_tracks(playlist_id TEXT NOT NULL, path TEXT NOT NULL, position INTEGER NOT NULL,
                 PRIMARY KEY(playlist_id,path));
+            CREATE TABLE IF NOT EXISTS playlist_shares(playlist_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(playlist_id,user_id));
+            CREATE TABLE IF NOT EXISTS playlist_covers(playlist_id TEXT PRIMARY KEY, color TEXT NOT NULL);
         ''')
         yield db
         db.commit()
@@ -95,6 +97,52 @@ def logout(root, token):
         db.execute('DELETE FROM sessions WHERE hash=?', (hashlib.sha256(token.encode()).hexdigest(),))
 
 
+def account_settings(root, user, body=None):
+    if not user:
+        raise AccountError(401, 'Войдите в аккаунт')
+    with database(root) as db:
+        if body is not None:
+            db.execute('BEGIN IMMEDIATE')
+            action = body.get('action')
+            if not isinstance(action, str):
+                raise AccountError(400, 'Некорректное действие')
+            if action == 'logout_all':
+                db.execute('DELETE FROM sessions WHERE user_id=?', (user['id'],))
+            elif action in {'password', 'reset_password'}:
+                target = user['id']
+                if action == 'reset_password':
+                    if not user['admin']:
+                        raise AccountError(403, 'Требуются права администратора')
+                    target = body.get('userId')
+                    if not isinstance(target, str) or not db.execute('SELECT 1 FROM users WHERE id=?', (target,)).fetchone():
+                        raise AccountError(404, 'Пользователь не найден')
+                # Require the caller's current password for both password changes and administrator resets.
+                current = body.get('currentPassword')
+                row = db.execute('SELECT password FROM users WHERE id=?', (user['id'],)).fetchone()
+                salt, expected = row[0].split(':')
+                if not isinstance(current, str) or len(current.encode()) > 1024 or not hmac.compare_digest(digest(current, salt), expected):
+                    raise AccountError(403, 'Неверный текущий пароль')
+                password = body.get('password')
+                if not isinstance(password, str) or not 8 <= len(password) or len(password.encode()) > 1024:
+                    raise AccountError(400, 'Пароль: от 8 символов, не более 1024 байт')
+                salt = secrets.token_hex(16)
+                db.execute('UPDATE users SET password=? WHERE id=?', (salt + ':' + digest(password, salt), target))
+                db.execute('DELETE FROM sessions WHERE user_id=?', (target,))
+            else:
+                raise AccountError(400, 'Неизвестное действие')
+        users = [dict(r) for r in db.execute('SELECT id,username,admin FROM users ORDER BY username')] if user['admin'] else []
+        sessions = db.execute('SELECT count(*) FROM sessions WHERE user_id=? AND expires>?', (user['id'], int(time.time()))).fetchone()[0]
+        return {'user': user, 'users': users, 'sessions': sessions}
+
+
+def playlist_grants(db, user):
+    # Sharing a playlist cannot re-share someone else's tracks.
+    rows = db.execute('''SELECT t.path,p.user_id,u.admin FROM playlist_tracks t
+        JOIN playlists p ON p.id=t.playlist_id JOIN users u ON u.id=p.user_id
+        JOIN playlist_shares s ON s.playlist_id=p.id WHERE s.user_id=?''', (user['id'],))
+    return {r['path'] for r in rows if can_manage({'id': r['user_id'], 'admin': r['admin']}, r['path'])}
+
+
 def owner(path):
     parts = path.split('/')
     return parts[1] if len(parts) >= 3 and parts[0] == 'users' else None
@@ -110,12 +158,13 @@ def visible(root, user, path):
     if owner(path) == user['id'] or (owner(path) is None and user['admin']):
         return True
     with database(root) as db:
-        return db.execute('SELECT 1 FROM shares WHERE path=? AND user_id=?', (path, user['id'])).fetchone() is not None
+        return db.execute('SELECT 1 FROM shares WHERE path=? AND user_id=?', (path, user['id'])).fetchone() is not None or path in playlist_grants(db, user)
 
 
 def library(root, user, files):
     with database(root) as db:
         granted = {r[0] for r in db.execute('SELECT path FROM shares WHERE user_id=?', (user['id'],))}
+        granted |= playlist_grants(db, user)
         names = {r['id']: r['username'] for r in db.execute('SELECT id, username FROM users')}
         administrator = db.execute('SELECT username FROM users WHERE admin=1 LIMIT 1').fetchone()
     return [{**f, 'access': 'mine' if can_manage(user, f['path']) else 'shared',
@@ -139,7 +188,7 @@ def shares(root, user, path, recipients=None):
 
 
 def playlists(root, user, allowed_paths, body=None):
-    """Membership never grants access to audio: revoked/missing tracks are filtered on every read."""
+    """Explicit playlist shares grant owner tracks; revoked/missing tracks are filtered on read."""
     with database(root) as db:
         if body is not None:
             db.execute('BEGIN IMMEDIATE')
@@ -168,6 +217,8 @@ def playlists(root, user, allowed_paths, body=None):
                 if action == 'rename':
                     db.execute('UPDATE playlists SET name=? WHERE id=?', (name, identifier))
                 elif action == 'delete':
+                    db.execute('DELETE FROM playlist_shares WHERE playlist_id=?', (identifier,))
+                    db.execute('DELETE FROM playlist_covers WHERE playlist_id=?', (identifier,))
                     db.execute('DELETE FROM playlist_tracks WHERE playlist_id=?', (identifier,))
                     db.execute('DELETE FROM playlists WHERE id=?', (identifier,))
                 elif action == 'add':
@@ -175,10 +226,35 @@ def playlists(root, user, allowed_paths, body=None):
                     db.execute('INSERT OR IGNORE INTO playlist_tracks VALUES (?,?,?)', (identifier, path, position))
                 elif action == 'remove':
                     db.execute('DELETE FROM playlist_tracks WHERE playlist_id=? AND path=?', (identifier, path))
+                elif action == 'cover':
+                    color = body.get('color')
+                    if not isinstance(color, str) or color not in {'blue', 'purple', 'green', 'orange', 'pink', 'slate'}:
+                        raise AccountError(400, 'Неизвестная обложка')
+                    db.execute('INSERT OR REPLACE INTO playlist_covers VALUES (?,?)', (identifier, color))
+                elif action == 'reorder':
+                    paths = body.get('paths')
+                    previous = [r[0] for r in db.execute('SELECT path FROM playlist_tracks WHERE playlist_id=? ORDER BY position', (identifier,))]
+                    shown = [p for p in previous if p in allowed_paths]
+                    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths) or len(paths) != len(set(paths)) or set(paths) != set(shown):
+                        raise AccountError(400, 'Список треков изменился. Обновите плейлист')
+                    ordered = paths + [p for p in previous if p not in allowed_paths]
+                    db.executemany('UPDATE playlist_tracks SET position=? WHERE playlist_id=? AND path=?', [(i, identifier, p) for i, p in enumerate(ordered)])
+                elif action == 'share':
+                    recipients = body.get('selected')
+                    known = {r[0] for r in db.execute('SELECT id FROM users WHERE id!=?', (user['id'],))}
+                    if not isinstance(recipients, list) or any(not isinstance(i, str) for i in recipients) or not set(recipients) <= known:
+                        raise AccountError(400, 'Неизвестный пользователь')
+                    db.execute('DELETE FROM playlist_shares WHERE playlist_id=?', (identifier,))
+                    db.executemany('INSERT INTO playlist_shares VALUES (?,?)', [(identifier, i) for i in set(recipients)])
                 else:
                     raise AccountError(400, 'Неизвестное действие')
         records = []
-        for row in db.execute('SELECT id,name FROM playlists WHERE user_id=? ORDER BY name COLLATE NOCASE,id', (user['id'],)):
+        for row in db.execute('''SELECT p.id,p.name,p.user_id,u.username FROM playlists p JOIN users u ON u.id=p.user_id
+                WHERE p.user_id=? OR EXISTS(SELECT 1 FROM playlist_shares s WHERE s.playlist_id=p.id AND s.user_id=?)
+                ORDER BY p.name COLLATE NOCASE,p.id''', (user['id'], user['id'])):
             paths = [track[0] for track in db.execute('SELECT path FROM playlist_tracks WHERE playlist_id=? ORDER BY position', (row['id'],)) if track[0] in allowed_paths]
-            records.append({**dict(row), 'paths': paths})
+            mine = row['user_id'] == user['id']
+            cover = db.execute('SELECT color FROM playlist_covers WHERE playlist_id=?', (row['id'],)).fetchone()
+            selected = [r[0] for r in db.execute('SELECT user_id FROM playlist_shares WHERE playlist_id=?', (row['id'],))] if mine else []
+            records.append({'id': row['id'], 'name': row['name'], 'paths': paths, 'canManage': mine, 'ownerName': row['username'], 'cover': cover[0] if cover else 'blue', 'selected': selected})
         return {'playlists': records}

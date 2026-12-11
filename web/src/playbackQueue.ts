@@ -44,3 +44,15 @@ export function removeQueuedTrack(state: PlaybackQueue, id: string): PlaybackQue
   const entries = state.entries.filter((track) => track.id !== id)
   return { entries, index: !current || current.id === id ? -1 : state.entries.slice(0, state.index).filter((track) => track.id !== id).length }
 }
+
+/** Editing upcoming occurrences never replaces the playing object or changes its index. */
+export function editUpcoming(state: PlaybackQueue, from: number, to?: number): PlaybackQueue {
+  if (from <= state.index || from >= state.entries.length || from < 0) return state
+  if (to !== undefined && (to <= state.index || to >= state.entries.length)) return state
+  const entries = [...state.entries]
+  const [entry] = entries.splice(from, 1)
+  if (to !== undefined) entries.splice(to, 0, entry)
+  // An explicit order is respected even while shuffle is enabled.
+  for (let i = state.index + 1; i < entries.length; i++) entries[i] = { ...entries[i], playNext: true }
+  return { entries, index: state.index }
+}

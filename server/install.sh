@@ -14,6 +14,11 @@ chown root:music /etc/music-api/token
 chmod 0640 /etc/music-api/token
 install -m 0644 "$script_dir/server.py" /opt/music-server/server.py
 install -m 0644 "$script_dir/accounts.py" /opt/music-server/accounts.py
+install -m 0644 "$script_dir/backup.py" /opt/music-server/backup.py
+install -m 0644 "$script_dir/manage_accounts.py" /opt/music-server/manage_accounts.py
+install -d -o root -g root -m 0700 /var/backups/music
+install -m 0644 "$script_dir/music-backup.service" /etc/systemd/system/music-backup.service
+install -m 0644 "$script_dir/music-backup.timer" /etc/systemd/system/music-backup.timer
 install -m 0644 "$script_dir/music-api.service" /etc/systemd/system/music-api.service
 # Existing audio remains in place. Grant the service group access without following symlinks.
 find /srv/music -type d -exec chgrp music {} + -exec chmod g+rwx {} +
@@ -25,4 +30,5 @@ fi
 systemctl daemon-reload
 systemctl enable --now music-api
 systemctl restart music-api
+systemctl enable --now music-backup.timer
 echo 'Installed. Open the website to register an account. Existing music belongs to the first administrator; other users see only their uploads and shared tracks.'

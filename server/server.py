@@ -789,6 +789,10 @@ class Handler(BaseHTTPRequestHandler):
                         user, token = accounts.sign_in(MUSIC_DIR, body.get("username"), body.get("password"), path.endswith("/register"), self.client_address[0])
                         self.session_cookie = f"music_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"
                         self._json(200, {"user": user, "token": token})
+                elif path == "/api/auth/settings" and self.command in {"GET", "POST"}:
+                    if self.command == "POST" and not self._origin_allowed():
+                        raise accounts.AccountError(403, "Origin is not allowed")
+                    self._json(200, accounts.account_settings(MUSIC_DIR, self.user, self._read_json() if self.command == "POST" else None))
                 else:
                     self._json(404, {"error": "not found"})
             except accounts.AccountError as exc:
@@ -813,6 +817,11 @@ class Handler(BaseHTTPRequestHandler):
             except accounts.AccountError as exc:
                 self.close_connection = True
                 self._json(exc.status, {"error": exc.message})
+            return True
+        if AUTH_ENABLED and path == "/api/playlist-users" and self.command == "GET":
+            with accounts.database(MUSIC_DIR) as db:
+                users = [dict(r) for r in db.execute('SELECT id,username FROM users WHERE id!=? ORDER BY username', (self.user['id'],))]
+            self._json(200, {"users": users})
             return True
         if AUTH_ENABLED and path == "/api/shares":
             try:
@@ -1312,6 +1321,25 @@ class Handler(BaseHTTPRequestHandler):
                 if expected_size is not None and staged.stat().st_size != int(expected_size):
                     raise ValueError("Upload size mismatch")
                 with _file_lock:
+                    # The web uploader opts into safe conflict handling. Legacy sync remains compatible.
+                    mode = params.get("conflict", ["replace"])[0]
+                    if mode not in {"replace", "safe", "rename"}:
+                        raise ValueError("Invalid conflict mode")
+                    if mode != "replace":
+                        candidates = [f for f in list_library() if (accounts.can_manage(self.user, f['path']) if AUTH_ENABLED else True)]
+                        duplicate = next((f for f in candidates if f.get('sha256') == checksum), None)
+                        if duplicate:
+                            uploaded.append({"name": filename, "path": duplicate['path'], "size": staged.stat().st_size, "sha256": checksum, "skipped": True})
+                            continue
+                        if destination.exists():
+                            if mode == "safe":
+                                self._json(409, {"error": "Файл с таким именем уже существует. Выберите другое имя или замену."})
+                                return
+                            original = destination
+                            number = 2
+                            while destination.exists():
+                                destination = original.with_name(f"{original.stem} ({number}){original.suffix}")
+                                number += 1
                     os.replace(staged, destination)
             finally:
                 staged.unlink(missing_ok=True)

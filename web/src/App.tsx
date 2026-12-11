@@ -1,3 +1,6 @@
+import { UploadPanel } from './UploadPanel'
+import { QueuePanel } from './QueuePanel'
+import { AccountSettings } from './AccountSettings'
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import './App.css'
@@ -25,7 +28,7 @@ import {
 } from './storage'
 import { TrimPage } from './TrimPage'
 import { TrackArt } from './TrackArt'
-import { authorizedFetch, uploadAudio } from './api'
+import { authorizedFetch } from './api'
 import { ShareButton } from './Accounts'
 import { PlaylistButton, PlaylistsPage } from './Playlists'
 import { VolumeControl } from './VolumeControl'
@@ -344,24 +347,6 @@ function App() {
     }
   }
 
-  async function uploadFiles(files: FileList | null) {
-    if (!files?.length) return
-    try {
-      setStatus('Загружаю файлы на Orange Pi…')
-      const base = serverUrl.replace(/\/$/, '')
-      for (const file of [...files]) {
-        const response = await uploadAudio(base, uploadDir, file, file.name)
-        if (!response.ok) {
-          throw new Error(`Ошибка загрузки ${file.name}: ${response.status}`)
-        }
-      }
-      setStatus(`Загружено ${files.length} файлов на Orange Pi.`)
-      await refreshRemoteLibrary()
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Не удалось загрузить файлы')
-    }
-  }
-
   async function deleteRemoteTrack(track: MusicTrack) {
     const confirmed = window.confirm(`Переместить «${track.title}» в корзину Orange Pi?`)
     if (!confirmed) return
@@ -651,7 +636,7 @@ function App() {
                 loadingRemote={loadingRemote}
                 uploadDir={uploadDir}
                 onUploadDirChange={setUploadDir}
-                onUpload={uploadFiles}
+                onUpload={refreshRemoteLibrary}
                 onPlay={(track, tracks) => playSelection(track, tracks ?? remoteTracks)}
                 onPlayNext={playTrackNext}
                 onToggleFavorite={toggleFavorite}
@@ -740,7 +725,7 @@ function App() {
                 <strong>{currentTrack.title}</strong>
                 <span>{currentTrack.artist || 'Неизвестный исполнитель'}</span>
               </div>
-              <div className="player-controls">
+              <div className="player-controls"><QueuePanel queue={playbackQueue} shuffle={shuffle} onChange={setPlaybackQueue} />
                 <button
                   type="button"
                   className={`player-btn player-btn-icon${shuffle ? ' active' : ''}`}
@@ -1024,7 +1009,7 @@ function SyncPage(props: {
   loadingRemote: boolean
   uploadDir: string
   onUploadDirChange: (value: string) => void
-  onUpload: (files: FileList | null) => Promise<void>
+  onUpload: () => Promise<void>
   onPlay: (track: MusicTrack, tracks?: MusicTrack[]) => void
   onPlayNext: (track: MusicTrack) => void
   onToggleFavorite: (trackId: string) => void
@@ -1103,17 +1088,7 @@ function SyncPage(props: {
             placeholder="Например: New arrivals/2026"
           />
         </label>
-        <label className="upload-zone">
-          <strong>Выбери файлы для загрузки</strong>
-          <span className="subtitle">MP3, FLAC, OGG, M4A и другие</span>
-          <input
-            type="file"
-            accept=".mp3,.flac,.ogg,.opus,.m4a,.aac,.wav"
-            multiple
-            hidden
-            onChange={(event) => void onUpload(event.target.files)}
-          />
-        </label>
+        <UploadPanel base={serverUrl} folder={uploadDir} onComplete={onUpload} />
       </article>
 
       <article className="panel">
@@ -1202,7 +1177,7 @@ function SettingsPage(props: {
   }, [serverUrl, onServerOnlineChange])
 
   return (
-    <section className="page-grid">
+    <section className="page-grid"><AccountSettings />
       <article className="panel">
         <div className="section-heading">
           <div>

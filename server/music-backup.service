@@ -1,0 +1,17 @@
+[Unit]
+Description=Back up Music audio and account database
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/music-server/backup.py --source /srv/music --destination /var/backups/music --keep 7
+User=root
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/srv/music
+ReadWritePaths=/var/backups/music

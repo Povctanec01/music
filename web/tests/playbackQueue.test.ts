@@ -40,3 +40,16 @@ test('idle play-next starts a queue, removal preserves the current occurrence', 
   assert.equal(removed.entries[removed.index].id, 'B')
   assert.equal(removeQueuedTrack(removed, 'B').index, -1)
 })
+
+test('upcoming edits preserve current occurrence and respect explicit ordering during shuffle', async () => {
+  const {editUpcoming} = await import('../src/playbackQueue.ts')
+  const state = enqueueNext(selectedQueue([a,b,c,d],b),b)
+  const moved = editUpcoming(state,4,2)
+  assert.equal(moved.entries[moved.index],b)
+  assert.deepEqual(moved.entries.map(t=>t.id),['A','B','D','B','C'])
+  assert.ok(hasPriorityNext(moved))
+  const removed = editUpcoming(moved,3)
+  assert.deepEqual(removed.entries.map(t=>t.id),['A','B','D','C'])
+  assert.equal(removed.entries[removed.index],b)
+  assert.equal(editUpcoming(state,state.index),state)
+})
