@@ -804,6 +804,34 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._json(401, {"error": "Войдите в аккаунт"})
             return True
+        if AUTH_ENABLED and path in {"/api/listening", "/api/statistics", "/api/admin", "/api/shares/bulk"}:
+            try:
+                if path == "/api/listening" and self.command == "POST" and self._origin_allowed():
+                    body=self._read_json()
+                    if not isinstance(body.get('path'),str) or not self._allowed_track(body['path']):
+                        raise accounts.AccountError(404,'Трек недоступен')
+                    self._json(200,accounts.report_listen(MUSIC_DIR,self.user,body))
+                elif path == "/api/shares/bulk" and self.command == "POST" and self._origin_allowed():
+                    body=self._read_json()
+                    paths=body.get('paths')
+                    if not isinstance(paths,list) or any(not isinstance(p,str) or safe_file(p) is None or safe_file(p).relative_to(MUSIC_DIR).as_posix()!=p for p in paths):
+                        raise accounts.AccountError(400,'Некорректные треки')
+                    self._json(200,accounts.bulk_share(MUSIC_DIR,self.user,paths,body.get('selected')))
+                elif path == "/api/statistics" and self.command == "GET":
+                    self._json(200,accounts.listening_stats(MUSIC_DIR,self.user))
+                elif path == "/api/admin" and self.command == "GET":
+                    data=accounts.listening_stats(MUSIC_DIR,self.user,True)
+                    with accounts.database(MUSIC_DIR) as db:
+                        owners={r['id']:r['username'] for r in db.execute('SELECT id,username FROM users')}
+                        audit={r['path']:dict(r) for r in db.execute('SELECT * FROM upload_audit')}
+                    data['files']=[{**f,'ownerName':owners.get(accounts.owner(f['path']),'povstanec (старая коллекция)'), 'uploadedAt':audit.get(f['path'],{}).get('created'), 'uploadedBy':owners.get(audit.get(f['path'],{}).get('user_id'),'Неизвестно: добавлено до учёта загрузок')} for f in list_library()]
+                    self._json(200,data)
+                else:
+                    raise accounts.AccountError(403,'Запрос запрещён')
+            except accounts.AccountError as exc:
+                self.close_connection=True
+                self._json(exc.status,{'error':exc.message})
+            return True
         if AUTH_ENABLED and path == "/api/playlists":
             try:
                 if self.command in {"GET", "HEAD"}:
@@ -1351,6 +1379,9 @@ class Handler(BaseHTTPRequestHandler):
                     "sha256": checksum,
                 }
             )
+            if AUTH_ENABLED:
+                with accounts.database(MUSIC_DIR) as db:
+                    db.execute('INSERT OR REPLACE INTO upload_audit VALUES (?,?,?)',(destination.relative_to(MUSIC_DIR).as_posix(),self.user['id'],int(time.time()*1000)))
             ensure_art_for_relative(destination.relative_to(MUSIC_DIR).as_posix())
 
         if not uploaded:

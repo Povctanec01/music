@@ -1,3 +1,5 @@
+import {useWebListening} from './useWebListening'
+import {StatsLinks, StatisticsPage} from './Statistics'
 import { UploadPanel } from './UploadPanel'
 import { QueuePanel } from './QueuePanel'
 import { AccountSettings } from './AccountSettings'
@@ -95,6 +97,7 @@ function App() {
   const queue = playbackQueue.entries
   const currentIndex = playbackQueue.index
   const currentTrack = currentIndex >= 0 ? queue[currentIndex] : null
+  useWebListening(audioRef,currentTrack,playbackRevision)
   const currentId = currentTrack?.id ?? null
   const hasTrack = currentTrack !== null
   const shuffleCandidates = playlistPool === null ? (remoteTracks.length ? remoteTracks : queue) : remoteTracks.filter(track => playlistPool.includes(track.id))
@@ -544,7 +547,7 @@ function App() {
             <span className="nav-icon">✂️</span>
             Редактор
           </NavLink>
-          <NavLink to="/settings" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+          <StatsLinks /><NavLink to="/settings" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
             <span className="nav-icon">⚙️</span>
             Настройки
           </NavLink>
@@ -600,7 +603,7 @@ function App() {
 
         {(location.pathname === '/' || location.pathname === '/sync') && (<div className="library-access" aria-label="Доступ к музыке">{[['all','Вся доступная'],['mine','Моя музыка'],['shared','Поделились со мной']].map(([value,label]) => <button key={value} type="button" className="btn" aria-pressed={accessFilter === value} onClick={() => setAccessFilter(value)}>{label}</button>)}</div>)}
 
-      <Routes>
+      <Routes><Route path="/statistics" element={<StatisticsPage />} /><Route path="/admin" element={<StatisticsPage admin />} />
           <Route
             path="/"
             element={
@@ -706,7 +709,7 @@ function App() {
           <span className="nav-icon">✂️</span>
           Редактор
         </NavLink>
-        <NavLink to="/settings" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
+        <StatsLinks /><NavLink to="/settings" className={({ isActive }) => `nav-item${isActive ? ' active' : ''}`}>
           <span className="nav-icon">⚙️</span>
           Настройки
         </NavLink>
@@ -1464,6 +1467,8 @@ function PlayNextButton({ track, onClick }: { track: MusicTrack; onClick: () => 
 function pageTitle(pathname: string): { title: string; subtitle: string } {
   if (pathname === '/playlists') return { title: 'Плейлисты', subtitle: 'Ваши подборки музыки' }
   switch (pathname) {
+    case '/statistics': return {title:'Статистика',subtitle:'Ваши прослушивания в веб-версии'}
+    case '/admin': return {title:'Админ-панель',subtitle:'Библиотека и прослушивания пользователей'}
     case '/sync':
       return {
         title: 'Синхронизация',

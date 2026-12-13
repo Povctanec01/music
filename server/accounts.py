@@ -29,6 +29,9 @@ def database(root):
             CREATE TABLE IF NOT EXISTS playlist_tracks(playlist_id TEXT NOT NULL, path TEXT NOT NULL, position INTEGER NOT NULL,
                 PRIMARY KEY(playlist_id,path));
             CREATE TABLE IF NOT EXISTS playlist_shares(playlist_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(playlist_id,user_id));
+            CREATE TABLE IF NOT EXISTS listening(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,path TEXT NOT NULL,ms INTEGER NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS listening_user ON listening(user_id,updated);
+            CREATE TABLE IF NOT EXISTS upload_audit(path TEXT PRIMARY KEY,user_id TEXT NOT NULL,created INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_covers(playlist_id TEXT PRIMARY KEY, color TEXT NOT NULL);
         ''')
         yield db
@@ -258,3 +261,51 @@ def playlists(root, user, allowed_paths, body=None):
             selected = [r[0] for r in db.execute('SELECT user_id FROM playlist_shares WHERE playlist_id=?', (row['id'],))] if mine else []
             records.append({'id': row['id'], 'name': row['name'], 'paths': paths, 'canManage': mine, 'ownerName': row['username'], 'cover': cover[0] if cover else 'blue', 'selected': selected})
         return {'playlists': records}
+
+
+def is_panel_admin(user):
+    return bool(user and user['admin'] and user['username'].lower() == 'povstanec')
+
+
+def bulk_share(root, user, paths, recipients):
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 1000 or any(not isinstance(p, str) or not can_manage(user,p) for p in paths):
+        raise AccountError(403, 'Выберите от 1 до 1000 собственных треков')
+    with database(root) as db:
+        db.execute('BEGIN IMMEDIATE')
+        known = {r[0] for r in db.execute('SELECT id FROM users WHERE id!=?', (user['id'],))}
+        if not isinstance(recipients,list) or any(not isinstance(i,str) for i in recipients) or not set(recipients) <= known:
+            raise AccountError(400,'Неизвестный пользователь')
+        for path in set(paths):
+            db.execute('DELETE FROM shares WHERE path=?',(path,))
+            db.executemany('INSERT INTO shares VALUES (?,?)',[(path,i) for i in set(recipients)])
+    return {'ok': True}
+
+
+def report_listen(root,user,body):
+    identifier,path,ms = body.get('id'),body.get('path'),body.get('ms')
+    if not isinstance(identifier,str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,80}',identifier) or not isinstance(path,str) or type(ms) is not int or ms < 0:
+        raise AccountError(400,'Некорректное прослушивание')
+    now=int(time.time()*1000)
+    with database(root) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT * FROM listening WHERE id=?',(identifier,)).fetchone()
+        if row and (row['user_id']!=user['id'] or row['path']!=path):
+            raise AccountError(409,'Другая сессия прослушивания')
+        if ms > (now-row['created']+15000 if row else 15000):
+            raise AccountError(400,'Недопустимая длительность')
+        if row:
+            db.execute('UPDATE listening SET ms=MAX(ms,?),updated=? WHERE id=?',(ms,now,identifier))
+        else:
+            db.execute('INSERT INTO listening VALUES (?,?,?,?,?,?)',(identifier,user['id'],path,ms,now,now))
+    return {'ok':True}
+
+
+def listening_stats(root,user,all_users=False):
+    if all_users and not is_panel_admin(user):
+        raise AccountError(403,'Доступ только для povstanec')
+    with database(root) as db:
+        condition='' if all_users else 'WHERE l.user_id=?'
+        args=() if all_users else (user['id'],)
+        rows=[dict(r) for r in db.execute('SELECT u.username,l.user_id,l.path,SUM(l.ms) AS ms,SUM(CASE WHEN l.ms>=10000 THEN 1 ELSE 0 END) AS plays,MAX(l.updated) AS lastPlayed FROM listening l JOIN users u ON u.id=l.user_id '+condition+' GROUP BY l.user_id,l.path ORDER BY ms DESC',args)]
+        users=[dict(r) for r in db.execute('SELECT id,username FROM users ORDER BY username')] if all_users else []
+    return {'rows':rows,'users':users,'since':'Статистика учитывает веб-прослушивания после включения функции. Прослушивание засчитывается от 10 секунд.'}

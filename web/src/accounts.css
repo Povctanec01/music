@@ -16,3 +16,9 @@
 .share-users input { width:20px; height:20px }
 .library-access { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 }
 .library-access button[aria-pressed=true] { background:#516bb0; color:white }
+
+.share-users label{padding:12px;border:1px solid #465574;border-radius:10px;cursor:pointer;min-height:48px}.share-users label:has(input:checked){background:#293e66;border-color:#94b4ff}.share-users span{overflow-wrap:anywhere}.share-tracks{max-height:28vh}.stats-scroll{overflow:auto;max-height:65vh}.stats-scroll table{border-collapse:collapse;width:100%;text-align:left}.stats-scroll th,.stats-scroll td{padding:12px;border-bottom:1px solid #364560;min-width:120px;overflow-wrap:anywhere}.stats-scroll td small{display:block;color:#aab8cf}.stats-scroll caption{text-align:left;font-weight:bold;padding:16px 0}
+
+.mobile-nav{overflow-x:auto}.mobile-nav .nav-item{flex-shrink:0;min-width:68px}
+
+.stats-page select{padding:10px;border-radius:8px;background:#111827;color:#e5e7eb;border:1px solid #536585;width:100%}
