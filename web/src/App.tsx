@@ -1,3 +1,4 @@
+import {loadAccessFilter,saveAccessFilter,loadPlayer,savePlayer,restoreQueue} from './playerStorage'
 import {useWebListening} from './useWebListening'
 import {StatsLinks, StatisticsPage} from './Statistics'
 import { UploadPanel } from './UploadPanel'
@@ -57,7 +58,7 @@ function App() {
   const [status, setStatus] = useState('Загружаю библиотеку с Orange Pi…')
   const [uploadDir, setUploadDir] = useState('')
   const [playlistPool, setPlaylistPool] = useState<string[] | null>(null)
-  const [accessFilter, setAccessFilter] = useState('all')
+  const [accessFilter, setAccessFilter] = useState(loadAccessFilter)
   const [searchQuery, setSearchQuery] = useState('')
   const [libraryTab, setLibraryTab] = useState<LibraryTab>(() => {
     const saved = loadLibraryTab()
@@ -73,6 +74,9 @@ function App() {
   const [serverOnline, setServerOnline] = useState<boolean | null>(null)
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
+  const savedPlayerRef = useRef(loadPlayer())
+  const restoreAttempted = useRef(false)
+  const restoring = useRef<{position:number;playing:boolean}|null>(null)
   const loudnessRef = useRef<LoudnessController | null>(null)
   const playerBarRef = useRef<HTMLElement | null>(null)
   const mainColumnRef = useRef<HTMLDivElement | null>(null)
@@ -104,6 +108,14 @@ function App() {
   const canGoNext = hasTrack && (hasPriorityNext(playbackQueue) || (shuffle ? shuffleCandidates.length > 1 : currentIndex < queue.length - 1))
   const canGoPrevious = hasTrack && (shuffle ? recentShuffleIdsRef.current.length >= 2 : currentIndex > 0)
 
+  useEffect(() => {saveAccessFilter(accessFilter)},[accessFilter])
+  const persistPlayer = useEffectEvent(() => {
+    if (!restoreAttempted.current || restoring.current) return
+    const audio=audioRef.current
+    if (!currentTrack || !audio || audio.readyState < 1) return
+    savePlayer(currentTrack ? {entries:queue.map(t=>({path:t.relativePath,playNext:!!t.playNext})),index:currentIndex,position:Math.max(0,audio?.currentTime || 0),playing:!!audio && !audio.paused && !audio.ended,pool:playlistPool===null ? null : remoteTracks.filter(t=>playlistPool.includes(t.id)).map(t=>t.relativePath)} : null)
+  })
+  useEffect(()=>{const timer=window.setInterval(persistPlayer,1000);window.addEventListener('pagehide',persistPlayer);return ()=>{clearInterval(timer);window.removeEventListener('pagehide',persistPlayer)}},[])
   const mediaPlay = useEffectEvent(() => resumePlayback())
   const mediaPause = useEffectEvent(() => audioRef.current?.pause())
   const mediaNext = useEffectEvent(() => { maybeRecordSkip(); playNext() })
@@ -243,14 +255,25 @@ function App() {
     }
     const source = currentTrack.objectUrl ?? currentTrack.remoteUrl
     if (!source) return
+    const resume=restoring.current
+    const applyResume=()=>{
+      if(!resume)return
+      const position=Math.min(resume.position,Math.max(0,Number.isFinite(audio.duration)?audio.duration-0.1:resume.position))
+      audio.currentTime=position
+      lastTrackedPosition.current=position*1000
+      setPositionMs(position*1000)
+      restoring.current=null
+      if(resume.playing)void audio.play().catch(()=>{setIsPlaying(false);setStatus('Трек восстановлен. Нажмите ▶, чтобы продолжить воспроизведение.')})
+    }
+    if(resume)audio.addEventListener('loadedmetadata',applyResume,{once:true})
     audio.src = source
     loudnessRef.current?.resetForTrack()
-    void audio.play().catch((error: unknown) => {
+    if (!resume) void audio.play().catch((error: unknown) => {
       if (error instanceof DOMException && error.name === 'AbortError') return
       setIsPlaying(false)
       setStatus(error instanceof Error ? error.message : 'Не удалось воспроизвести трек')
     })
-    setPositionMs(0)
+    setPositionMs(resume ? resume.position*1000 : 0)
     setDurationMs(currentTrack.durationMs)
     lastTrackedPosition.current = 0
     pendingListenedMs.current = 0
@@ -260,6 +283,8 @@ function App() {
       lastPlayedAt: Date.now(),
     }))
     return () => {
+      audio.removeEventListener('loadedmetadata',applyResume)
+      if(restoring.current===resume)restoring.current=null
       const listened = pendingListenedMs.current
       pendingListenedMs.current = 0
       if (listened > 0) updateBehavior(currentTrack.id, (current) => ({
@@ -342,6 +367,15 @@ function App() {
         ...(item.album ? { album: item.album } : {}),
       }))
       setRemoteTracks(tracks)
+      if (!restoreAttempted.current) {
+        restoreAttempted.current=true
+        const saved=savedPlayerRef.current
+        if (saved) {
+          const restored=restoreQueue(saved,tracks)
+          if(restored){restoring.current={position:saved.position,playing:saved.playing};setPlaybackQueue(restored);setPlaylistPool(saved.pool===null ? null : tracks.filter(t=>saved.pool!.includes(t.relativePath)).map(t=>t.id))}
+          else savePlayer(null)
+        }
+      }
       setStatus(`На Orange Pi найдено ${tracks.length} файлов.`)
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Не удалось получить библиотеку с Orange Pi')
