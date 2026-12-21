@@ -17,11 +17,93 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class QueueRegressionTest {
     private val context: Context get() = InstrumentationRegistry.getInstrumentation().targetContext
     private val container get() = (context.applicationContext as MusicApplication).container
+
+    @Test fun shuffleKeepsPlayingPastItsInitialQueueAndSkipsUnreadableTracks() = runBlocking {
+        container.preferences.setGithubRepo("")
+        container.appUpdateManager.checkForUpdates()
+        fun fixture(name: String, bytes: ByteArray): Track {
+            val file = File(context.filesDir, name).apply { writeBytes(bytes) }
+            return Track(file.toURI().toString(), Uri.fromFile(file), file.name, file.name, "Shuffle", "", "",
+                2_000, file.length(), null, null, file.lastModified(), "audio/wav")
+        }
+        val valid = fixture("shuffle-valid.wav", pcmWav(2))
+        val unreadable = fixture("shuffle-invalid.wav", "invalid audio".toByteArray())
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val playback = container.playbackController
+            withTimeout(20_000) {
+                var focused = false
+                while (!focused || !playback.state.value.connected) {
+                    activity.onActivity { focused = it.hasWindowFocus() }
+                    delay(100)
+                }
+            }
+            val future = MediaController.Builder(context, SessionToken(context, ComponentName(context, MusicPlaybackService::class.java))).buildAsync()
+            val remote = withContext(Dispatchers.IO) { future.get(10, TimeUnit.SECONDS) }
+            val automaticTransitions = AtomicInteger()
+            val listener = object : Player.Listener {
+                override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) automaticTransitions.incrementAndGet()
+                }
+            }
+            try {
+                withContext(Dispatchers.Main) {
+                    remote.addListener(listener)
+                    if (playback.state.value.shuffle) playback.toggleShuffle()
+                    playback.play(listOf(valid), 0)
+                }
+                withTimeout(10_000) { while (!playback.state.value.isPlaying) delay(50) }
+                withContext(Dispatchers.Main) { playback.toggleShuffle() }
+                withTimeout(10_000) {
+                    while (!playback.state.value.shuffle || playback.state.value.queueSize < 4) delay(50)
+                }
+                // A one-track library must remain playable even after the initial buffer is consumed.
+                withTimeout(40_000) { while (automaticTransitions.get() < 7) delay(100) }
+                withContext(Dispatchers.Main) {
+                    assertTrue(remote.isPlaying)
+                    val entries = List(remote.mediaItemCount) {
+                        remote.getMediaItemAt(it).mediaMetadata.extras?.getString("music.queue.entry")
+                    }
+                    assertTrue(entries.all { it != null })
+                    assertEquals(entries.size, entries.toSet().size)
+                }
+
+                // Reaching the end while the queue changes still leaves a usable next track.
+                val oldEntry = withContext(Dispatchers.Main) {
+                    val entry = remote.currentMediaItem?.mediaMetadata?.extras?.getString("music.queue.entry")
+                    remote.removeMediaItems(remote.currentMediaItemIndex + 1, remote.mediaItemCount)
+                    remote.seekTo(remote.duration.coerceAtLeast(0L))
+                    entry
+                }
+                withTimeout(10_000) {
+                    while (!withContext(Dispatchers.Main) {
+                        remote.isPlaying && remote.currentMediaItem?.mediaMetadata?.extras?.getString("music.queue.entry") != oldEntry
+                    }) delay(50)
+                }
+
+                withContext(Dispatchers.Main) { playback.play(listOf(unreadable, valid), 0) }
+                withTimeout(15_000) {
+                    while (playback.state.value.currentId != valid.id || !playback.state.value.isPlaying) delay(50)
+                }
+                withContext(Dispatchers.Main) { playback.skipNext() }
+                delay(500)
+                assertEquals(valid.id, playback.state.value.currentId)
+                assertTrue(playback.state.value.isPlaying)
+            } finally {
+                withContext(Dispatchers.Main) {
+                    remote.removeListener(listener)
+                    if (playback.state.value.shuffle) playback.toggleShuffle()
+                    playback.clearQueue()
+                    remote.release()
+                }
+            }
+        }
+    }
 
     @Test fun rapidShuffleTogglesCannotOverwriteOrderedQueueAndRequestsSurviveModes() = runBlocking {
         container.preferences.setGithubRepo("")

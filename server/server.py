@@ -175,6 +175,30 @@ def safe_file(relative: str) -> Path | None:
     return candidate
 
 
+def guest_audio_path(relative: str) -> bool:
+    parts = relative.split('/')
+    return (bool(parts) and parts[0].lower() != 'users'
+            and all(part and not part.startswith('.') for part in parts)
+            and Path(relative).suffix.lower() in AUDIO_EXT)
+
+
+def guest_download_path(relative: str) -> bool:
+    if guest_audio_path(relative):
+        return True
+    # Older Android clients fetch the JPEG sidecar directly before trying /api/art/.
+    path = Path(relative)
+    if path.suffix.lower() != '.jpg':
+        return False
+    for extension in AUDIO_EXT:
+        audio = path.with_suffix(extension).as_posix()
+        if not guest_audio_path(audio):
+            continue
+        target = safe_file(audio)
+        if target is not None and target.relative_to(MUSIC_DIR).as_posix() == audio:
+            return True
+    return False
+
+
 def safe_directory(relative: str) -> Path | None:
     # Query parameters have already been decoded by parse_qs.
     relative = relative.strip("/")
@@ -772,7 +796,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def _account_routes(self):
         path = urllib.parse.urlparse(self.path).path
-        self.user = accounts.session_user(MUSIC_DIR, self._session_token()) if AUTH_ENABLED else None
+        token = self._session_token()
+        self.user = accounts.session_user(MUSIC_DIR, token) if AUTH_ENABLED else None
+        # Legacy apps can sync only the original collection. A revoked or expired
+        # account session must still report 401 so the client can ask for login.
+        guest_route = (
+            self.command in {"GET", "HEAD"} and (
+                path == "/api/library" or path.startswith("/files/") or
+                (path.startswith("/api/art/") and path != "/api/art/refresh")
+            )
+        ) or (self.command == "POST" and path == "/api/art/prefetch" and self._origin_allowed())
+        legacy_token = write_token() if token and guest_route and not self.user else ""
+        self.guest_sync = AUTH_ENABLED and not self.user and guest_route and (
+            not token or bool(legacy_token and self.headers.get("Authorization", "").startswith("Bearer ")
+                              and secrets.compare_digest(token.encode(), legacy_token.encode()))
+        )
         if path.startswith("/api/auth/"):
             try:
                 if self.command == "GET" and path == "/api/auth/me":
@@ -800,17 +838,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(exc.status, {"error": exc.message})
             return True
         protected = path.startswith(("/api/", "/files/")) and path not in {"/api/health", "/api/releases/latest", "/api/apk/latest"}
-        if AUTH_ENABLED and protected and not self.user:
+        if AUTH_ENABLED and protected and not self.user and not self.guest_sync:
             self.close_connection = True
             self._json(401, {"error": "Войдите в аккаунт"})
             return True
-        if AUTH_ENABLED and path in {"/api/listening", "/api/statistics", "/api/admin", "/api/shares/bulk"}:
+        if AUTH_ENABLED and path in {"/api/listening", "/api/playback-presence", "/api/statistics", "/api/admin", "/api/shares/bulk"}:
             try:
                 if path == "/api/listening" and self.command == "POST" and self._origin_allowed():
                     body=self._read_json()
                     if not isinstance(body.get('path'),str) or not self._allowed_track(body['path']):
                         raise accounts.AccountError(404,'Трек недоступен')
                     self._json(200,accounts.report_listen(MUSIC_DIR,self.user,body))
+                elif path == "/api/playback-presence" and self.command == "POST" and self._origin_allowed():
+                    self._json(200,accounts.report_playback_presence(MUSIC_DIR,self.user,self._read_json()))
                 elif path == "/api/shares/bulk" and self.command == "POST" and self._origin_allowed():
                     body=self._read_json()
                     paths=body.get('paths')
@@ -821,6 +861,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200,accounts.listening_stats(MUSIC_DIR,self.user))
                 elif path == "/api/admin" and self.command == "GET":
                     data=accounts.listening_stats(MUSIC_DIR,self.user,True)
+                    data['nowPlaying']=accounts.current_listening(MUSIC_DIR,self.user)
                     with accounts.database(MUSIC_DIR) as db:
                         owners={r['id']:r['username'] for r in db.execute('SELECT id,username FROM users')}
                         audit={r['path']:dict(r) for r in db.execute('SELECT * FROM upload_audit')}
@@ -884,6 +925,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _visible_files(self, force=False):
         files = list_library(force=force)
+        if self.guest_sync:
+            return [{**f, "access": "common", "canManage": False} for f in files if guest_audio_path(f["path"])]
         return accounts.library(MUSIC_DIR, self.user, files) if AUTH_ENABLED else files
 
     def _allowed_track(self, relative, manage=False):
@@ -892,7 +935,10 @@ class Handler(BaseHTTPRequestHandler):
         # Resolve before checking ownership, rejecting aliases and symlink escapes.
         target = safe_file(relative)
         allowed = target is not None and target.resolve().relative_to(MUSIC_DIR).as_posix() == relative
-        allowed = allowed and (accounts.can_manage(self.user, relative) if manage else accounts.visible(MUSIC_DIR, self.user, relative))
+        if self.guest_sync and not manage:
+            allowed = allowed and guest_download_path(relative)
+        else:
+            allowed = allowed and (accounts.can_manage(self.user, relative) if manage else accounts.visible(MUSIC_DIR, self.user, relative))
         if not allowed:
             self._json(404, {"error": "Трек не найден или недоступен"})
         return allowed
@@ -944,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if path in {"/api/art/refresh", "/api/art/prefetch", "/api/library/refresh", "/api/trash"} and not self._require_write_auth():
+        if path in {"/api/art/refresh", "/api/art/prefetch", "/api/library/refresh", "/api/trash"} and not self.guest_sync and not self._require_write_auth():
             return
         if path == "/api/trash":
             self._json(200, {"files": [e for e in trash_entries() if not AUTH_ENABLED or accounts.can_manage(self.user, e["path"])]})
@@ -1004,7 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/art/prefetch":
             try:
-                files = self._visible_files(force=True)
+                files = self._visible_files(force=not self.guest_sync)
                 schedule_art_prefetch(files, force=False)
                 ready = sum(1 for item in files if item.get("hasArt"))
                 self._json(
@@ -1047,9 +1093,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self._account_routes():
             return
-        if not self._require_write_auth():
-            return
         parsed = urllib.parse.urlparse(self.path)
+        if not (self.guest_sync and parsed.path == "/api/art/prefetch") and not self._require_write_auth():
+            return
         match = re.fullmatch(r"/api/trash/([a-f0-9]{32})/restore", parsed.path)
         if match:
             if AUTH_ENABLED and not any(e["id"] == match[1] and accounts.can_manage(self.user, e["path"]) for e in trash_entries()):
@@ -1069,22 +1115,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/art/prefetch":
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length else b"{}"
-                body = json.loads(raw.decode("utf-8") or "{}")
+                if self.guest_sync:
+                    body = self._read_json()
+                else:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length) if length else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
                 if not isinstance(body, dict):
                     raise ValueError("JSON object expected")
                 paths = body.get("paths") or []
                 if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
                     raise ValueError("paths must be an array of strings")
-                force = bool(body.get("force"))
-                if AUTH_ENABLED and any(not accounts.visible(MUSIC_DIR, self.user, path) for path in paths):
+                force = bool(body.get("force")) and not self.guest_sync
+                if self.guest_sync:
+                    allowed_paths = {file['path'] for file in self._visible_files()}
+                    if any(path not in allowed_paths or not guest_audio_path(path) for path in paths):
+                        self._json(404, {"error": "Track not found"})
+                        return
+                elif AUTH_ENABLED and any(not accounts.visible(MUSIC_DIR, self.user, path) for path in paths):
                     self._json(404, {"error": "Track not found"})
                     return
                 if paths:
                     self._json(200, prefetch_art_for_paths(paths, force=force))
                 else:
-                    files = self._visible_files(force=True)
+                    files = self._visible_files(force=not self.guest_sync)
                     schedule_art_prefetch(files, force=force)
                     ready = sum(1 for item in files if item.get("hasArt"))
                     self._json(
@@ -1096,6 +1150,9 @@ class Handler(BaseHTTPRequestHandler):
                             "status": "prefetch_scheduled",
                         },
                     )
+            except accounts.AccountError as exc:
+                self.close_connection = True
+                self._json(exc.status, {"error": exc.message})
             except (ValueError, UnicodeError) as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:

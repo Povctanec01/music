@@ -34,6 +34,11 @@ class AccountServerIntegrationTest {
         val base = InstrumentationRegistry.getArguments().getString("accountTestServer") ?: error("Disposable accountTestServer required")
         check(base == "http://10.0.2.2:8780")
         val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+        val guest = ServerClient(json)
+        val guestFiles = guest.library(base)
+        assertTrue(guestFiles.any { it.path == "Common.wav" })
+        assertTrue(guestFiles.none { it.path.startsWith("users/") })
+        guest.downloadCall(base, "Common.wav", 4).execute().use { assertEquals(206, it.code) }
         var aliceToken = ""
         var bobToken = ""
         val alice = ServerClient(json) { aliceToken }
@@ -46,6 +51,7 @@ class AccountServerIntegrationTest {
         alice.upload(base, "", "mobile.wav", pcmWav(2), "audio/wav")
         val mine = alice.library(base).first { it.path.startsWith("users/${a.user!!.id}/") }
         assertEquals("mine", mine.access)
+        guest.downloadCall(base, mine.path, 0).execute().use { assertEquals(404, it.code) }
         assertFalse(bob.library(base).any { it.path == mine.path })
         bob.downloadCall(base, mine.path, 0).execute().use { assertEquals(404, it.code) }
         alice.shares(base, mine.path, listOf(b.user!!.id))

@@ -232,7 +232,7 @@ fun MusicApp() {
             composable(Routes.Library) {
                 LibraryScreen(onOpenPlayer = { navController.navigate(Routes.NowPlaying) })
             }
-            composable(Routes.Sync) { SyncScreen() }
+            composable(Routes.Sync) { SyncScreen(onOpenAccount = { navController.navigateTop(Routes.Settings) }) }
             composable(Routes.Trim) { TrimScreen() }
             composable(Routes.Settings) { SettingsScreen() }
             composable(Routes.NowPlaying) {

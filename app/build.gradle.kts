@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
+}
+
+val releaseSigning = Properties().apply {
+    val propertiesFile = rootProject.file(".signing/signing.properties")
+    if (propertiesFile.isFile) {
+        propertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -25,10 +34,11 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file(System.getProperty("user.home") + "/.android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            storeFile = rootProject.file(".signing/music-release.p12")
+            storeType = "PKCS12"
+            storePassword = releaseSigning.getProperty("storePassword", "")
+            keyAlias = "music-release"
+            keyPassword = storePassword
         }
     }
 

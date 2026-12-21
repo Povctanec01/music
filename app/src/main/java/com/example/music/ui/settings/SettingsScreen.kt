@@ -125,7 +125,7 @@ fun SettingsScreen(viewModel: SettingsViewModel = viewModel()) {
                         OutlinedButton(onClick = { register = !register }, enabled = !accountBusy) { Text(if (register) "Уже есть аккаунт" else "Создать аккаунт") }
                     }
                     if (accountMessage.isNotBlank()) Text(accountMessage)
-                    Text("В библиотеке видны только ваши загрузки и треки, которыми с вами поделились.")
+                    Text(if (accountName.isBlank()) "Старую коллекцию можно скачивать без входа. Для личной библиотеки войдите в аккаунт." else "В библиотеке видны только ваши загрузки и треки, которыми с вами поделились.")
                 }
             }
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {

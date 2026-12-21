@@ -43,10 +43,11 @@ import com.example.music.domain.model.DownloadStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SyncScreen(viewModel: SyncViewModel = viewModel()) {
+fun SyncScreen(onOpenAccount: () -> Unit, viewModel: SyncViewModel = viewModel()) {
     var sharing by remember { mutableStateOf<String?>(null) }
     sharing?.let { TrackSharingDialog(it) { sharing = null } }
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val accountName by viewModel.accountName.collectAsStateWithLifecycle()
     val tasks by viewModel.downloads.tasks.collectAsStateWithLifecycle()
     val running by viewModel.downloads.running.collectAsStateWithLifecycle()
     val paused by viewModel.downloads.paused.collectAsStateWithLifecycle()
@@ -62,6 +63,9 @@ fun SyncScreen(viewModel: SyncViewModel = viewModel()) {
             TopAppBar(
                 title = { Text("Синхронизация") },
                 actions = {
+                    TextButton(onClick = onOpenAccount) {
+                        Text(if (accountName.isBlank()) "Войти" else "Аккаунт")
+                    }
                     IconButton(onClick = viewModel::refresh, enabled = !state.checking) {
                         Icon(Icons.Default.Refresh, contentDescription = "Обновить")
                     }

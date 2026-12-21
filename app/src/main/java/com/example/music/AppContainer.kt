@@ -1,6 +1,5 @@
 package com.example.music
 
-import kotlinx.coroutines.launch
 import android.content.Context
 import com.example.music.data.download.DownloadManager
 import com.example.music.data.library.LibraryRepository
@@ -14,6 +13,13 @@ import com.example.music.domain.art.SidecarArtSync
 import com.example.music.domain.art.TrackArtRepository
 import com.example.music.domain.recommendation.RecommendationEngine
 import com.example.music.player.PlaybackController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 
 class AppContainer(context: Context) {
@@ -59,6 +65,15 @@ class AppContainer(context: Context) {
 
     fun start() {
         playbackController.connect()
+        // The playback service can resume while the library screen is not open.
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+            combine(
+                libraryRepository.tracks,
+                playbackController.state.map { it.shuffle }.distinctUntilChanged(),
+            ) { tracks, shuffle -> if (shuffle) tracks else emptyList() }
+                .distinctUntilChanged()
+                .collect { playbackController.setShufflePool(it) }
+        }
         appUpdateManager.warmUp()
     }
 }

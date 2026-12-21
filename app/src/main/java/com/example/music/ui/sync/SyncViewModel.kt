@@ -9,6 +9,9 @@ import com.example.music.domain.model.ConnectionChannel
 import com.example.music.domain.model.RemoteFile
 import com.example.music.domain.model.ServerEndpoint
 import com.example.music.domain.model.Track
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -41,12 +44,14 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     private val preferences = container.preferences
     private val library = container.libraryRepository
     val downloads = container.downloadManager
+    val accountName = preferences.accountName.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), "")
 
     private val checking = MutableStateFlow(false)
     private val endpoint = MutableStateFlow<ServerEndpoint?>(null)
     private val error = MutableStateFlow<String?>(null)
     private val remote = MutableStateFlow<List<RemoteFile>>(emptyList())
     private val selected = MutableStateFlow<Set<String>>(emptySet())
+    private var refreshJob: Job? = null
 
     private val core = combine(checking, endpoint, error, remote, selected, ::SyncCore)
 
@@ -73,12 +78,12 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refresh() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             checking.value = true
             error.value = null
             val sessionToken = preferences.apiToken
             try {
-                check(sessionToken.isNotBlank()) { "Войдите в аккаунт в настройках" }
                 val lan = preferences.lanUrlOnce()
                 val tailscale = preferences.tailscaleUrlOnce()
                 val found = server.pickEndpoint(lan, tailscale)
@@ -93,11 +98,14 @@ class SyncViewModel(application: Application) : AndroidViewModel(application) {
                     remote.value = files
                     selected.value = diff(library.tracks.value, files).map { it.path }.toSet()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                if (preferences.apiToken != sessionToken) return@launch
                 error.value = e.message ?: "Не удалось получить список с сервера"
                 remote.value = emptyList()
             } finally {
-                checking.value = false
+                if (isActive) checking.value = false
             }
         }
     }

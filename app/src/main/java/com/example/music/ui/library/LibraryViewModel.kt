@@ -116,19 +116,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             library.tracks.collect { tracks ->
                 libraryTracks = tracks
-                if (playback.state.value.shuffle && tracks.isNotEmpty()) {
-                    playback.setShufflePool(tracks)
-                }
                 playback.restoreIfNeeded(tracks)
-            }
-        }
-        viewModelScope.launch {
-            var wasShuffle = false
-            playback.state.collect { state ->
-                if (state.shuffle && !wasShuffle && libraryTracks.isNotEmpty()) {
-                    playback.setShufflePool(libraryTracks)
-                }
-                wasShuffle = state.shuffle
             }
         }
         viewModelScope.launch {

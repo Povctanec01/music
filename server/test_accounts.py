@@ -80,6 +80,41 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/shares', {'path': path, 'selected': []}, self.alice['token'])[0], 200)
         self.assertEqual(self.request('GET', url, token=self.bob['token'])[0], 404)
 
+    def test_guest_sync_can_read_legacy_audio_and_cover_only(self):
+        legacy = 'трек %.mp3'
+        cover = server.MUSIC_DIR / 'трек %.jpg'
+        cover.write_bytes(b'\xff\xd8' + b'c' * 200)
+        (server.MUSIC_DIR / 'unrelated.jpg').write_bytes(b'private image')
+        (server.MUSIC_DIR / 'notes.txt').write_bytes(b'private notes')
+        private = self.private()
+        encode = server.urllib.parse.quote
+        for token in ['', 'test-access-token']:
+            code, _, raw = self.request('GET', '/api/library', token=token)
+            self.assertEqual(code, 200)
+            files = json.loads(raw)['files']
+            self.assertEqual({f['path'] for f in files}, {legacy, 'empty.wav'})
+            self.assertTrue(all(f['access'] == 'common' and not f['canManage'] for f in files))
+            url = '/files/' + encode(legacy)
+            self.assertEqual(self.request('GET', url, token=token)[2], b'0123456789')
+            self.assertEqual(self.request('HEAD', url, token=token)[0], 200)
+            self.assertEqual(self.request('GET', url, token=token, headers={'Range': 'bytes=3-5'})[2], b'345')
+            self.assertEqual(self.request('GET', '/files/' + encode(cover.name), token=token)[2], cover.read_bytes())
+            self.assertEqual(self.request('GET', '/api/art/' + encode(legacy), token=token)[2], cover.read_bytes())
+            self.assertEqual(self.request('GET', '/api/art/prefetch', token=token)[0], 200)
+            self.assertEqual(self.request('POST', '/api/art/prefetch', {'paths': [legacy], 'force': True}, token=token)[0], 200)
+            self.assertEqual(self.request('POST', '/api/art/prefetch', {'paths': [private]}, token=token)[0], 404)
+            self.assertEqual(self.request('POST', '/api/art/prefetch', {'paths': [legacy]}, token=token, headers={'Origin': 'http://evil.example'})[0], 401)
+            for path in [private, private.replace('.mp3', '.jpg'), 'unrelated.jpg', 'notes.txt', '.accounts.sqlite3']:
+                self.assertEqual(self.request('GET', '/files/' + encode(path), token=token)[0], 404)
+            self.assertEqual(self.request('GET', '/api/art/' + encode(private), token=token)[0], 404)
+            for path in ['/api/admin', '/api/trash', '/api/statistics', '/api/playlists', '/api/art/refresh', '/api/library/refresh']:
+                self.assertEqual(self.request('GET', path, token=token)[0], 401)
+            self.assertEqual(self.request('POST', '/api/upload', {}, token=token)[0], 401)
+            self.assertEqual(self.request('DELETE', url.replace('/files/', '/api/file/'), token=token)[0], 401)
+        self.assertEqual(self.request('GET', '/api/library', token='expired-session')[0], 401)
+        self.assertEqual(self.request('GET', '/api/auth/me')[0], 401)
+        self.assertEqual(json.loads(self.request('GET', '/api/library', token=self.bob['token'])[2])['files'], [])
+
     def test_upload_ownership_trash_and_path_aliases(self):
         path = self.private()
         # Multipart upload must always land in the authenticated user's namespace.

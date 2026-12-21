@@ -17,6 +17,7 @@ import com.example.music.domain.model.Track
 import com.example.music.domain.metadata.TrackMetadataReader
 import com.example.music.domain.recommendation.ShufflePicker
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -41,6 +42,7 @@ data class PlayerUiState(
     val positionMs: Long = 0L,
     val shuffle: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val repeatRemaining: Int = 0,
     val queueSize: Int = 0,
     val currentIndex: Int = 0,
     val queue: List<QueueItem> = emptyList(),
@@ -70,17 +72,24 @@ class PlaybackController(
     private var shufflePool: List<Track> = emptyList()
     private var shuffleEnabled = false
     private val recentShuffleIds = ArrayDeque<String>()
-    private var advancingWeighted = false
     private var queueRevision = 0L
     private var shuffleBuildJob: Job? = null
+    private var shuffleMaintenanceJob: Job? = null
+    private var shuffleAdvanceEntry: String? = null
+    private val failedShuffleIds = mutableSetOf<String>()
     private var orderedQueue: List<MediaItem> = emptyList()
     private var orderedRepeatMode = Player.REPEAT_MODE_OFF
+    private var repeatRemaining = 0
+    private var repeatTransitionPending = false
     private var entrySerial = 0L
 
     private fun invalidateQueueWork(): Long {
         queueRevision++
         shuffleBuildJob?.cancel()
         shuffleBuildJob = null
+        shuffleMaintenanceJob?.cancel()
+        shuffleMaintenanceJob = null
+        shuffleAdvanceEntry = null
         return queueRevision
     }
 
@@ -98,29 +107,50 @@ class PlaybackController(
     private fun pendingNext(player: Player): List<MediaItem> =
         (player.currentMediaItemIndex + 1 until player.mediaItemCount).map { player.getMediaItemAt(it) }
             .filter { it.mediaMetadata.extras?.getBoolean(PLAY_NEXT) == true }
-    private fun randomItem(track: Track): MediaItem = priority(orderedQueue.firstOrNull { it.mediaId == track.id } ?: queueItem(track), false)
-
     private fun shuffleItems(tracks: List<Track>, selected: MediaItem, player: Player): List<MediaItem> {
         val index = tracks.indexOfFirst { it.id == selected.mediaId }.coerceAtLeast(0)
         val pending = pendingNext(player)
         val requestedIds = pending.map { it.mediaId }.toSet()
-        return tracks.take(index).map(::randomItem) + selected + pending +
-            tracks.drop(index + 1).filterNot { it.id in requestedIds }.map(::randomItem)
+        return tracks.take(index).map(::queueItem) + selected + pending +
+            tracks.drop(index + 1).filterNot { it.id in requestedIds }.map(::queueItem)
     }
 
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     private val listener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            repeatTransitionPending = reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT
+            if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+                if (repeatRemaining > 0) {
+                    repeatRemaining--
+                    if (repeatRemaining == 0) {
+                        playerOrNull()?.let { player ->
+                            player.repeatMode = Player.REPEAT_MODE_OFF
+                            orderedRepeatMode = Player.REPEAT_MODE_OFF
+                            scope.launch { preferences.setRepeatMode(Player.REPEAT_MODE_OFF) }
+                        }
+                    }
+                }
+            } else if (repeatRemaining > 0) {
+                repeatRemaining = 0
+                playerOrNull()?.repeatMode = Player.REPEAT_MODE_OFF
+            }
+            controller?.let { publish(it) }
+        }
+
         override fun onEvents(player: Player, events: Player.Events) {
             trackListeningSignals(player)
             publish(player)
             if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
                 val currentId = player.currentMediaItem?.mediaId
-                if (currentId != null) rememberRecent(currentId)
-                if (shuffleEnabled) scope.launch { maintainShuffleQueue(player) }
+                if (!repeatTransitionPending && currentId != null) rememberRecent(currentId)
+                repeatTransitionPending = false
             }
-            maybeContinueWeightedShuffle(player)
+            if (events.contains(Player.EVENT_PLAYER_ERROR) && player.playerError != null) {
+                recoverShuffleError(player)
+            }
+            scheduleShuffleMaintenance(player)
         }
     }
 
@@ -152,8 +182,10 @@ class PlaybackController(
     fun play(tracks: List<Track>, index: Int) {
         val player = controller ?: return
         if (tracks.isEmpty()) return
+        clearFiniteRepeat(player)
         val safeIndex = index.coerceIn(0, tracks.lastIndex)
         val revision = invalidateQueueWork()
+        failedShuffleIds.clear()
         restored = true
         orderedQueue = tracks.map(::queueItem)
         val selected = orderedQueue[safeIndex]
@@ -164,7 +196,7 @@ class PlaybackController(
                 val queue = buildShuffleQueue(tracks[safeIndex])
                 if (!shuffleEnabled || revision != queueRevision) return@launch
                 player.shuffleModeEnabled = false
-                player.repeatMode = Player.REPEAT_MODE_OFF
+                player.repeatMode = if (repeatRemaining > 0) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                 val items = shuffleItems(queue, selected, player)
                 val startIndex = items.indexOfFirst { entryKey(it) == entryKey(selected) }.coerceAtLeast(0)
                 player.setMediaItems(items, startIndex, C.TIME_UNSET)
@@ -182,12 +214,14 @@ class PlaybackController(
     fun setShufflePool(tracks: List<Track>) {
         if (tracks.isEmpty()) return
         shufflePool = tracks
+        controller?.let(::scheduleShuffleMaintenance)
     }
 
     fun playNext(track: Track) {
         val player = controller ?: return
         if (player.mediaItemCount == 0) { play(listOf(track), 0); return }
         if (shuffleEnabled) {
+            failedShuffleIds.remove(track.id)
             shufflePool = (listOf(track) + shufflePool.filter { it.id != track.id })
         }
         val current = player.currentMediaItem ?: return
@@ -207,6 +241,7 @@ class PlaybackController(
         invalidateQueueWork()
         orderedQueue = emptyList()
         shufflePool = emptyList()
+        failedShuffleIds.clear()
         recentShuffleIds.clear()
         controller?.let { it.pause(); it.clearMediaItems(); publish(it) }
     }
@@ -218,11 +253,13 @@ class PlaybackController(
 
     fun skipNext() {
         val player = controller ?: return
+        clearFiniteRepeat(player)
         if (shuffleEnabled) {
             if (player.hasNextMediaItem()) {
-                player.seekToNextMediaItem()
+                seekToNextShuffleItem(player)
             } else {
-                scope.launch { advanceWeighted(player) }
+                shuffleAdvanceEntry = player.currentMediaItem?.let(::entryKey)
+                scheduleShuffleMaintenance(player)
             }
             return
         }
@@ -233,6 +270,7 @@ class PlaybackController(
 
     fun skipPrevious() {
         val player = controller ?: return
+        clearFiniteRepeat(player)
         if (shuffleEnabled) {
             if (player.hasPreviousMediaItem()) {
                 player.seekToPreviousMediaItem()
@@ -262,6 +300,7 @@ class PlaybackController(
         val enabled = shuffleEnabled
         scope.launch { preferences.setShuffle(enabled) }
         if (shuffleEnabled) {
+            failedShuffleIds.clear()
             if (orderedQueue.isEmpty()) orderedQueue = List(player.mediaItemCount) { player.getMediaItemAt(it) }
             shuffleBuildJob = scope.launch {
                 while (shuffleEnabled && revision == queueRevision) {
@@ -273,7 +312,7 @@ class PlaybackController(
                     val items = shuffleItems(queue, selected, player)
                     val startIndex = items.indexOfFirst { entryKey(it) == entryKey(selected) }.coerceAtLeast(0)
                     val wasPlaying = player.playWhenReady
-                    player.repeatMode = Player.REPEAT_MODE_OFF
+                    player.repeatMode = if (repeatRemaining > 0) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
                     player.setMediaItems(items, startIndex, player.currentPosition.coerceAtLeast(0L))
                     player.prepare()
                     if (wasPlaying) player.play() else player.pause()
@@ -293,7 +332,7 @@ class PlaybackController(
             val items = orderedQueue.map { priority(it, entryKey(it) in requested) }.toMutableList()
             items[index] = selected
             val wasPlaying = player.playWhenReady
-            player.repeatMode = orderedRepeatMode
+            player.repeatMode = if (repeatRemaining > 0) Player.REPEAT_MODE_ONE else orderedRepeatMode
             player.setMediaItems(items, index, player.currentPosition.coerceAtLeast(0L))
             player.prepare()
             if (wasPlaying) player.play() else player.pause()
@@ -303,19 +342,30 @@ class PlaybackController(
 
     fun cycleRepeat() {
         val player = controller ?: return
-        if (shuffleEnabled) return
-        val next = when (player.repeatMode) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-            else -> Player.REPEAT_MODE_OFF
-        }
-        player.repeatMode = next
-        scope.launch { preferences.setRepeatMode(next) }
+        if (player.currentMediaItem == null) return
+        repeatRemaining = (repeatRemaining + 1).coerceAtMost(99)
+        player.repeatMode = Player.REPEAT_MODE_ONE
+        // The repeat count is session state, so a process restart must not turn it into infinite repeat.
+        orderedRepeatMode = Player.REPEAT_MODE_OFF
+        scope.launch { preferences.setRepeatMode(Player.REPEAT_MODE_OFF) }
+        publish(player)
     }
+
+    private fun clearFiniteRepeat(player: Player) {
+        if (repeatRemaining <= 0) return
+        repeatRemaining = 0
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        orderedRepeatMode = Player.REPEAT_MODE_OFF
+        scope.launch { preferences.setRepeatMode(Player.REPEAT_MODE_OFF) }
+        publish(player)
+    }
+
+    private fun playerOrNull(): Player? = controller
 
     fun jumpToQueueIndex(index: Int) {
         val player = controller ?: return
         if (index in 0 until player.mediaItemCount) {
+            clearFiniteRepeat(player)
             invalidateQueueWork()
             player.seekToDefaultPosition(index)
             player.play()
@@ -428,7 +478,7 @@ class PlaybackController(
             val selected = orderedQueue.firstOrNull { it.mediaId == current.id } ?: queueItem(current)
             val items = shuffleItems(queue, selected, player)
             val startIndex = items.indexOfFirst { entryKey(it) == entryKey(selected) }.coerceAtLeast(0)
-            player.repeatMode = Player.REPEAT_MODE_OFF
+            player.repeatMode = if (repeatRemaining > 0) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
             player.setMediaItems(items, startIndex, restoredPosition)
         } else {
             player.repeatMode = snapshot.repeatMode
@@ -445,63 +495,60 @@ class PlaybackController(
         return tracks.firstOrNull { it.id == id }
     }
 
-    private fun maybeContinueWeightedShuffle(player: Player) {
-        if (!shuffleEnabled || advancingWeighted || !player.playWhenReady) return
-        if (player.playbackState != Player.STATE_ENDED) return
-        if (player.hasNextMediaItem()) return
-        scope.launch { advanceWeighted(player) }
+    private fun scheduleShuffleMaintenance(player: Player) {
+        if (!shuffleEnabled || shuffleBuildJob?.isActive == true || shuffleMaintenanceJob?.isActive == true) return
+        val source = player.currentMediaItem?.let(::entryKey) ?: return
+        val remaining = player.mediaItemCount - player.currentMediaItemIndex - 1
+        val advance = shuffleAdvanceEntry == source || (player.playWhenReady && player.playbackState == Player.STATE_ENDED)
+        val canRefill = shufflePool.any { it.id !in failedShuffleIds }
+        val trimHistory = player.mediaItemCount > 8 && player.currentMediaItemIndex > 2
+        if (!trimHistory && !(canRefill && remaining < 3) && !(advance && player.hasNextMediaItem())) return
+        // A single refill owns the queue at a time, including callbacks caused by adding media items.
+        shuffleMaintenanceJob = scope.launch(start = CoroutineStart.LAZY) { maintainShuffleQueue(player) }
+        shuffleMaintenanceJob?.start()
     }
 
-    private suspend fun advanceWeighted(player: Player) {
-        if (advancingWeighted || !shuffleEnabled) return
-        val revision = queueRevision
-        val source = player.currentMediaItem?.let(::entryKey)
-        val pool = shufflePool
-        if (pool.isEmpty()) return
-        advancingWeighted = true
-        try {
-            val behavior = preferences.listeningBehaviorOnce()
-            val favorites = preferences.favoritesOnce()
-            if (!shuffleEnabled || revision != queueRevision || player.currentMediaItem?.let(::entryKey) != source) return
-            if (player.hasNextMediaItem()) { player.seekToNextMediaItem(); return }
-            val exclude = recentShuffleIds.toList().takeLast(8)
-            val next = ShufflePicker.pickNext(
-                pool = pool,
-                behavior = behavior,
-                favorites = favorites,
-                excludeIds = exclude,
-                random = Random.Default,
-            ) ?: return
-            playWeightedTrack(next, expectedRevision = revision, expectedSource = source, honorNext = true)
-        } finally {
-            advancingWeighted = false
+    private fun seekToNextShuffleItem(player: Player) {
+        shuffleAdvanceEntry = null
+        val needsPrepare = player.playbackState == Player.STATE_IDLE
+        player.seekToNextMediaItem()
+        if (needsPrepare) player.prepare()
+    }
+
+    private fun recoverShuffleError(player: Player) {
+        if (!shuffleEnabled || !player.playWhenReady) return
+        val current = player.currentMediaItem ?: return
+        failedShuffleIds.add(current.mediaId)
+        clearFiniteRepeat(player)
+        player.repeatMode = Player.REPEAT_MODE_OFF
+        for (index in player.mediaItemCount - 1 downTo player.currentMediaItemIndex + 1) {
+            if (player.getMediaItemAt(index).mediaId in failedShuffleIds) player.removeMediaItem(index)
         }
+        shuffleAdvanceEntry = entryKey(current)
     }
 
     private suspend fun playWeightedTrack(
         track: Track, recordRecent: Boolean = true,
         expectedRevision: Long = queueRevision,
         expectedSource: String? = controller?.currentMediaItem?.let(::entryKey),
-        honorNext: Boolean = false,
     ) {
         val player = controller ?: return
         val queue = buildShuffleQueue(track)
         if (!shuffleEnabled || expectedRevision != queueRevision || player.currentMediaItem?.let(::entryKey) != expectedSource) return
-        if (honorNext && player.hasNextMediaItem()) { player.seekToNextMediaItem(); return }
         if (recordRecent) rememberRecent(track.id)
-        val selected = randomItem(track)
+        val selected = queueItem(track)
         val items = shuffleItems(queue, selected, player)
         val startIndex = items.indexOfFirst { entryKey(it) == entryKey(selected) }.coerceAtLeast(0)
         val wasPlaying = player.playWhenReady
         player.shuffleModeEnabled = false
-        player.repeatMode = Player.REPEAT_MODE_OFF
+        player.repeatMode = if (repeatRemaining > 0) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.setMediaItems(items, startIndex, C.TIME_UNSET)
         player.prepare()
         if (wasPlaying) player.play() else player.pause()
     }
 
     private suspend fun buildShuffleQueue(startTrack: Track, upcomingCount: Int = 4): List<Track> {
-        val pool = shufflePool
+        val pool = shufflePool.filterNot { it.id in failedShuffleIds }
         if (pool.isEmpty()) return listOf(startTrack)
 
         val queue = mutableListOf<Track>()
@@ -531,34 +578,36 @@ class PlaybackController(
     }
 
     private suspend fun maintainShuffleQueue(player: Player) {
-        if (!shuffleEnabled || shufflePool.isEmpty()) return
+        if (!shuffleEnabled) return
         val revision = queueRevision
-        val source = player.currentMediaItem?.let(::entryKey)
+        val source = player.currentMediaItem?.let(::entryKey) ?: return
         if (player.mediaItemCount > 8 && player.currentMediaItemIndex > 2) {
-            player.removeMediaItem(0)
+            player.removeMediaItems(0, player.currentMediaItemIndex - 2)
         }
         var trailing = player.mediaItemCount - (player.currentMediaItemIndex + 1)
-        if (trailing >= 3) return
-
-        val behavior = preferences.listeningBehaviorOnce()
-        val favorites = preferences.favoritesOnce()
-        if (!shuffleEnabled || revision != queueRevision || player.currentMediaItem?.let(::entryKey) != source) return
-        trailing = player.mediaItemCount - (player.currentMediaItemIndex + 1)
-        if (trailing >= 3) return
-        val exclude = (
-            recentShuffleIds.toList().takeLast(8) +
-                List(player.mediaItemCount) { player.getMediaItemAt(it).mediaId }
-            ).toMutableSet()
-        repeat(3 - trailing) {
-            val next = ShufflePicker.pickNext(
-                pool = shufflePool,
-                behavior = behavior,
-                favorites = favorites,
-                excludeIds = exclude.toList(),
-                random = Random.Default,
-            ) ?: return
-            player.addMediaItem(randomItem(next))
-            exclude += next.id
+        if (trailing < 3 && shufflePool.any { it.id !in failedShuffleIds }) {
+            val behavior = preferences.listeningBehaviorOnce()
+            val favorites = preferences.favoritesOnce()
+            if (!shuffleEnabled || revision != queueRevision || player.currentMediaItem?.let(::entryKey) != source) return
+            trailing = player.mediaItemCount - (player.currentMediaItemIndex + 1)
+            val pool = shufflePool.filterNot { it.id in failedShuffleIds }
+            val exclude = (recentShuffleIds.toList().takeLast(8) +
+                List(player.mediaItemCount) { player.getMediaItemAt(it).mediaId }).toMutableSet()
+            val upcoming = buildList {
+                repeat((3 - trailing).coerceAtLeast(0)) {
+                    val next = ShufflePicker.pickNext(pool, behavior, favorites, exclude, Random.Default) ?: return@repeat
+                    add(queueItem(next))
+                    exclude += next.id
+                }
+            }
+            if (upcoming.isNotEmpty()) player.addMediaItems(upcoming)
+        }
+        // A refill may arrive after the player reached the end; seeking is required
+        // even when a next item has now been added to the timeline.
+        if (player.currentMediaItem?.let(::entryKey) == source && player.hasNextMediaItem()) {
+            if (shuffleAdvanceEntry == source || (player.playWhenReady && player.playbackState == Player.STATE_ENDED)) {
+                seekToNextShuffleItem(player)
+            }
         }
     }
 
@@ -585,6 +634,7 @@ class PlaybackController(
                 controller?.let {
                     collectListenedTime(it)
                     publish(it, positionOnly = true)
+                    scheduleShuffleMaintenance(it)
                 }
                 delay(500)
             }
@@ -699,6 +749,7 @@ class PlaybackController(
             positionMs = player.currentPosition.coerceAtLeast(0L),
             shuffle = shuffleEnabled,
             repeatMode = player.repeatMode,
+            repeatRemaining = repeatRemaining,
             queueSize = player.mediaItemCount,
             currentIndex = player.currentMediaItemIndex.coerceAtLeast(0),
             queue = if (positionOnly) _state.value.queue else queue,

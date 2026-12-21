@@ -31,6 +31,7 @@ def database(root):
             CREATE TABLE IF NOT EXISTS playlist_shares(playlist_id TEXT NOT NULL, user_id TEXT NOT NULL, PRIMARY KEY(playlist_id,user_id));
             CREATE TABLE IF NOT EXISTS listening(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,path TEXT NOT NULL,ms INTEGER NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS listening_user ON listening(user_id,updated);
+            CREATE TABLE IF NOT EXISTS playback_presence(user_id TEXT NOT NULL,client_id TEXT NOT NULL,path TEXT NOT NULL,playing INTEGER NOT NULL,position_ms INTEGER NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(user_id,client_id));
             CREATE TABLE IF NOT EXISTS upload_audit(path TEXT PRIMARY KEY,user_id TEXT NOT NULL,created INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS playlist_covers(playlist_id TEXT PRIMARY KEY, color TEXT NOT NULL);
         ''')
@@ -298,6 +299,45 @@ def report_listen(root,user,body):
         else:
             db.execute('INSERT INTO listening VALUES (?,?,?,?,?,?)',(identifier,user['id'],path,ms,now,now))
     return {'ok':True}
+
+
+def report_playback_presence(root, user, body):
+    client_id, path, playing, position = body.get('clientId'), body.get('path'), body.get('playing'), body.get('positionMs')
+    if not isinstance(client_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{16,80}', client_id):
+        raise AccountError(400, 'Некорректный идентификатор плеера')
+    if path is None:
+        if playing is not False:
+            raise AccountError(400, 'Некорректное состояние плеера')
+        with database(root) as db:
+            db.execute('DELETE FROM playback_presence WHERE user_id=? AND client_id=?', (user['id'], client_id))
+        return {'ok': True}
+    if (not isinstance(path, str) or type(playing) is not bool or type(position) is not int
+            or position < 0 or position > 7 * 24 * 60 * 60 * 1000):
+        raise AccountError(400, 'Некорректное состояние плеера')
+    if not visible(root, user, path):
+        raise AccountError(404, 'Трек недоступен')
+    now = int(time.time() * 1000)
+    with database(root) as db:
+        db.execute('DELETE FROM playback_presence WHERE updated<?', (now - 24 * 60 * 60 * 1000,))
+        db.execute('''INSERT INTO playback_presence VALUES (?,?,?,?,?,?)
+            ON CONFLICT(user_id,client_id) DO UPDATE SET path=excluded.path,playing=excluded.playing,
+            position_ms=excluded.position_ms,updated=excluded.updated''',
+            (user['id'], client_id, path, int(playing), position, now))
+    return {'ok': True}
+
+
+def current_listening(root, user):
+    if not is_panel_admin(user):
+        raise AccountError(403, 'Доступ только для povstanec')
+    cutoff = int(time.time() * 1000) - 45_000
+    with database(root) as db:
+        rows = db.execute('''SELECT u.id AS user_id,u.username,p.path,p.playing,p.position_ms,p.updated
+            FROM playback_presence p JOIN users u ON u.id=p.user_id WHERE p.updated>=?
+            ORDER BY p.updated DESC''', (cutoff,)).fetchall()
+    latest = {}
+    for row in rows:
+        latest.setdefault(row['user_id'], dict(row))
+    return list(latest.values())
 
 
 def listening_stats(root,user,all_users=False):
